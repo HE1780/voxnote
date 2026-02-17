@@ -1,0 +1,2849 @@
+//
+//  AppCoordinator.swift
+//  voxnote
+//
+//  Created on 2026-01-25.
+//
+
+import Foundation
+import SwiftUI
+import SwiftData
+import Combine
+import AppKit
+import os.log
+
+extension Notification.Name {
+    static let switchModel = Notification.Name("com.voxnote.switchModel")
+    static let modelActiveChanged = Notification.Name("com.voxnote.modelActiveChanged")
+    static let requestActiveModel = Notification.Name("com.voxnote.requestActiveModel")
+}
+
+struct HotkeyConflict: Equatable {
+    let existingIdentifier: String
+    let incomingIdentifier: String
+    let combination: HotkeyRegistrationState.Combination
+
+    var conflictKey: String {
+        [existingIdentifier, incomingIdentifier]
+            .sorted()
+            .joined(separator: "|") + "|\(combination.keyCode)|\(combination.modifiers)"
+    }
+}
+
+struct HotkeyRegistrationState {
+    struct Combination: Hashable {
+        let keyCode: UInt32
+        let modifiers: UInt32
+    }
+
+    private(set) var registeredIdentifiersByCombination: [Combination: String] = [:]
+
+    static func shouldRegisterHotkeys(hasCompletedOnboarding: Bool) -> Bool {
+        hasCompletedOnboarding
+    }
+
+    mutating func register(
+        identifier: String,
+        keyCode: UInt32,
+        modifiers: UInt32
+    ) -> HotkeyConflict? {
+        let combination = Combination(keyCode: keyCode, modifiers: modifiers)
+
+        if let existingIdentifier = registeredIdentifiersByCombination[combination] {
+            return HotkeyConflict(
+                existingIdentifier: existingIdentifier,
+                incomingIdentifier: identifier,
+                combination: combination
+            )
+        }
+
+        registeredIdentifiersByCombination[combination] = identifier
+        return nil
+    }
+}
+
+struct HotkeyBindingSnapshot: Equatable {
+    let hotkey: String
+    let keyCode: Int
+    let modifiers: Int
+}
+
+struct HotkeySettingsSnapshot: Equatable {
+    let hasCompletedOnboarding: Bool
+    let pushToTalk: HotkeyBindingSnapshot
+    let toggle: HotkeyBindingSnapshot
+    let copyLastTranscript: HotkeyBindingSnapshot
+    let quickCapturePTT: HotkeyBindingSnapshot
+    let quickCaptureToggle: HotkeyBindingSnapshot
+}
+
+struct SettingsObservationSnapshot: Equatable {
+    let outputMode: String
+    let selectedInputDeviceUID: String
+    let floatingIndicatorEnabled: Bool
+    let floatingIndicatorType: String
+    let aiEnhancementEnabled: Bool
+    let enableUIContext: Bool
+    let vibeLiveSessionEnabled: Bool
+    let hotkeys: HotkeySettingsSnapshot
+}
+
+@MainActor
+@Observable
+final class AppCoordinator {
+
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["VOXNOTE_TEST_MODE"] == "1"
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private enum RecordingTriggerSource: String {
+        case statusBarMenu = "status-bar-menu"
+        case hotkeyToggle = "hotkey-toggle"
+        case hotkeyPushToTalk = "hotkey-push-to-talk"
+        case hotkeyQuickCapturePTT = "hotkey-quick-capture-ptt"
+        case hotkeyQuickCaptureToggle = "hotkey-quick-capture-toggle"
+        case floatingIndicatorStop = "floating-indicator-stop"
+        case pillIndicatorStop = "pill-indicator-stop"
+        case pillIndicatorStart = "pill-indicator-start"
+    }
+
+    // MARK: - Services
+    
+    let permissionManager: PermissionManager
+    let audioRecorder: AudioRecorder
+    let transcriptionService: TranscriptionService
+    let modelManager: ModelManager
+    let aiEnhancementService: AIEnhancementService
+    let hotkeyManager: HotkeyManager
+    let launchAtLoginManager: LaunchAtLoginManager
+    let updateService: UpdateService
+    let outputManager: OutputManager
+    let historyStore: HistoryStore
+    let dictionaryStore: DictionaryStore
+    let settingsStore: SettingsStore
+    let notesStore: NotesStore
+    let contextCaptureService: ContextCaptureService
+    let contextEngineService: ContextEngineService
+    let promptPresetStore: PromptPresetStore
+    let mentionRewriteService: MentionRewriteService
+    let mediaPauseService: MediaPauseService
+
+    // MARK: - UI Controllers
+    
+    let statusBarController: StatusBarController
+    let floatingIndicatorController: FloatingIndicatorController
+    let pillFloatingIndicatorController: PillFloatingIndicatorController
+    let onboardingController: OnboardingWindowController
+    let splashController: SplashWindowController
+    let mainWindowController: MainWindowController
+    let noteEditorWindowController: NoteEditorWindowController
+    
+    // MARK: - Quick Capture State
+    
+    private var isQuickCaptureMode = false
+    private var quickCaptureTranscription: String?
+    
+    // MARK: - State
+    
+    private(set) var activeModelName: String?
+    private(set) var isRecording = false
+    private(set) var isProcessing = false
+    private(set) var error: Error?
+    
+    private var recordingStartTime: Date?
+    private var cancellables = Set<AnyCancellable>()
+    private var capturedContext: CapturedContext?
+    private var capturedSnapshot: ContextSnapshot?
+    private var capturedAdapterCapabilities: AppAdapterCapabilities?
+    private var capturedRoutingSignal: PromptRoutingSignal?
+    private var contextSessionState: ContextSessionState?
+    private var contextSessionPollTimer: Timer?
+    private var contextSessionAppActivationObserver: NSObjectProtocol?
+    private var lastFocusOrWindowUpdateAt: Date?
+    private let contextSessionPollInterval: TimeInterval = 1.25
+    private let contextSessionFocusUpdateThrottle: TimeInterval = 0.75
+    private var recordingStartAttemptCounter: UInt64 = 0
+    private var reportedHotkeyConflicts = Set<String>()
+    private let appContextAdapterRegistry = AppContextAdapterRegistry()
+    private let promptRoutingResolver: any PromptRoutingResolver = NoOpPromptRoutingResolver()
+    private let enableSystemHooks: Bool
+    private var lastObservedSettingsSnapshot: SettingsObservationSnapshot?
+    private var hasRequestedAccessibilityPermissionThisLaunch = false
+    private var hasShownAccessibilityFallbackAlertThisLaunch = false
+    private var pillIndicatorHiddenUntil: Date?
+    private var pillIndicatorHiddenTask: Task<Void, Never>?
+
+    // MARK: - Dictionary Replacements
+    
+    /// Stores the last applied dictionary replacements for use in AI enhancement prompts
+    var lastAppliedReplacements: [(original: String, replacement: String)] = []
+    
+    // MARK: - Escape Key Cancellation
+    
+    private var escapeEventTap: CFMachPort?
+    private var escapeRunLoopSource: CFRunLoopSource?
+    private var escapeGlobalMonitor: Any?
+    private var modifierEventTap: CFMachPort?
+    private var modifierRunLoopSource: CFRunLoopSource?
+    private var modifierGlobalMonitor: Any?
+    private var lastEscapeTime: Date?
+    private var lastEscapeSignalTime: Date?
+    private let doubleEscapeThreshold: TimeInterval = 0.4
+    private let duplicateEscapeSignalThreshold: TimeInterval = 0.08
+    
+    // MARK: - Initialization
+    
+    init(
+        modelContext: ModelContext,
+        modelContainer: ModelContainer,
+        enableSystemHooks: Bool? = nil
+    ) {
+        self.enableSystemHooks = enableSystemHooks ?? !Self.isRunningTests
+        self.permissionManager = PermissionManager()
+        do {
+            self.audioRecorder = try AudioRecorder(permissionManager: permissionManager)
+        } catch {
+            Log.app.error("Failed to initialize AudioRecorder: \(error)")
+            fatalError("Failed to initialize AudioRecorder: \(error)")
+        }
+        self.transcriptionService = TranscriptionService()
+        self.modelManager = ModelManager()
+        self.aiEnhancementService = AIEnhancementService()
+        self.hotkeyManager = HotkeyManager()
+        self.launchAtLoginManager = LaunchAtLoginManager()
+        self.updateService = UpdateService()
+        self.settingsStore = SettingsStore()
+        self.audioRecorder.setPreferredInputDeviceUID(settingsStore.selectedInputDeviceUID)
+        
+        let initialOutputMode: OutputMode = settingsStore.outputMode == "directInsert" ? .directInsert : .clipboard
+        self.outputManager = OutputManager(outputMode: initialOutputMode)
+        self.historyStore = HistoryStore(modelContext: modelContext)
+        self.dictionaryStore = DictionaryStore(modelContext: modelContext)
+        self.notesStore = NotesStore(modelContext: modelContext, aiEnhancementService: aiEnhancementService, settingsStore: settingsStore)
+        self.contextCaptureService = ContextCaptureService()
+        self.contextEngineService = ContextEngineService()
+        self.promptPresetStore = PromptPresetStore(modelContext: modelContext)
+        self.mentionRewriteService = MentionRewriteService()
+        self.mediaPauseService = MediaPauseService()
+
+        self.statusBarController = StatusBarController(
+            audioRecorder: audioRecorder,
+            settingsStore: settingsStore
+        )
+        self.statusBarController.setModelContainer(modelContainer)
+        self.floatingIndicatorController = FloatingIndicatorController()
+        self.pillFloatingIndicatorController = PillFloatingIndicatorController()
+        self.onboardingController = OnboardingWindowController()
+        let splashState = SplashScreenState()
+        self.splashController = SplashWindowController(state: splashState)
+        self.mainWindowController = MainWindowController()
+        self.mainWindowController.setModelContainer(modelContainer)
+        self.noteEditorWindowController = NoteEditorWindowController()
+        self.noteEditorWindowController.setModelContainer(modelContainer)
+        self.mainWindowController.onOpenSettings = { [weak self] in
+            self?.statusBarController.showSettings(tab: .general)
+        }
+
+        self.statusBarController.onToggleRecording = { [weak self] in
+            await self?.handleToggleRecording(source: .statusBarMenu)
+        }
+
+        self.statusBarController.onCopyLastTranscript = { [weak self] in
+            await self?.handleCopyLastTranscript()
+        }
+
+        self.statusBarController.onPasteLastTranscript = { [weak self] in
+            await self?.handlePasteLastTranscript()
+        }
+
+        self.statusBarController.onExportLastTranscript = { [weak self] in
+            await self?.handleExportLastTranscript()
+        }
+
+        self.statusBarController.onClearAudioBuffer = { [weak self] in
+            await self?.handleClearAudioBuffer()
+        }
+
+        self.statusBarController.onCancelOperation = { [weak self] in
+            await self?.handleCancelOperation()
+        }
+
+        self.statusBarController.onToggleOutputMode = { [weak self] in
+            self?.handleToggleOutputMode()
+        }
+
+        self.statusBarController.onToggleAIControlled = { [weak self] in
+            self?.handleToggleAIEnhancement()
+        }
+
+        self.statusBarController.onSelectPromptPreset = { [weak self] presetId in
+            self?.handleSelectPromptPreset(presetId)
+        }
+
+        self.statusBarController.onToggleFloatingIndicator = { [weak self] in
+            self?.handleToggleFloatingIndicator()
+        }
+
+        self.statusBarController.onToggleLaunchAtLogin = { [weak self] in
+            self?.handleToggleLaunchAtLogin()
+        }
+
+        self.statusBarController.onOpenHistory = { [weak self] in
+            self?.handleOpenHistory()
+        }
+
+        self.statusBarController.onHideFloatingIndicatorForOneHour = { [weak self] in
+            self?.handleHidePillIndicatorForOneHour()
+        }
+
+        self.statusBarController.onReportIssue = { [weak self] in
+            self?.handleReportIssue()
+        }
+
+        self.statusBarController.onSelectInputDeviceUID = { [weak self] uid in
+            self?.handleSelectInputDeviceUID(uid)
+        }
+
+        self.statusBarController.onShowApp = { [weak self] in
+            self?.handleShowApp()
+        }
+
+        self.statusBarController.onSelectModel = { [weak self] modelName in
+            Task { @MainActor in
+                await self?.switchToModel(named: modelName)
+            }
+        }
+
+        self.statusBarController.onMenuWillOpen = { [weak self] in
+            await self?.refreshStatusBarModelMenu()
+        }
+
+        self.statusBarController.onCheckForUpdates = { [weak self] in
+            self?.handleCheckForUpdates()
+        }
+
+        self.statusBarController.setMainWindowController(mainWindowController)
+        
+        self.audioRecorder.onAudioLevel = { [weak self] level in
+            self?.floatingIndicatorController.updateAudioLevel(level)
+            self?.pillFloatingIndicatorController.updateAudioLevel(level)
+        }
+        
+        self.floatingIndicatorController.onStopRecording = { [weak self] in
+            Task { @MainActor in
+                await self?.handleToggleRecording(source: .floatingIndicatorStop)
+            }
+        }
+        
+        self.pillFloatingIndicatorController.onStopRecording = { [weak self] in
+            Task { @MainActor in
+                await self?.handleToggleRecording(source: .pillIndicatorStop)
+            }
+        }
+
+        self.pillFloatingIndicatorController.onCancelRecording = { [weak self] in
+            Task { @MainActor in
+                await self?.handleCancelOperation()
+            }
+        }
+
+        self.pillFloatingIndicatorController.onStartRecording = { [weak self] in
+            Task { @MainActor in
+                await self?.handleToggleRecording(source: .pillIndicatorStart)
+            }
+        }
+
+        self.pillFloatingIndicatorController.onHideForOneHour = { [weak self] in
+            self?.handleHidePillIndicatorForOneHour()
+        }
+
+        self.pillFloatingIndicatorController.onReportIssue = { [weak self] in
+            self?.handleReportIssue()
+        }
+
+        self.pillFloatingIndicatorController.onGoToSettings = { [weak self] in
+            self?.statusBarController.showSettings(tab: .general)
+        }
+
+        self.pillFloatingIndicatorController.onViewTranscriptHistory = { [weak self] in
+            self?.handleOpenHistory()
+        }
+
+        self.pillFloatingIndicatorController.onPasteLastTranscript = { [weak self] in
+            await self?.handlePasteLastTranscript()
+        }
+
+        self.pillFloatingIndicatorController.onSelectInputDeviceUID = { [weak self] uid in
+            self?.handleSelectInputDeviceUID(uid)
+        }
+
+        self.pillFloatingIndicatorController.availableInputDevicesProvider = {
+            AudioDeviceManager.inputDevices().map { (uid: $0.uid, displayName: $0.displayName) }
+        }
+
+        self.pillFloatingIndicatorController.selectedInputDeviceUIDProvider = { [weak self] in
+            self?.settingsStore.selectedInputDeviceUID ?? ""
+        }
+
+        self.pillFloatingIndicatorController.updateStartRecordingHotkey(settingsStore.toggleHotkey)
+
+        self.lastObservedSettingsSnapshot = currentSettingsObservationSnapshot()
+        if self.enableSystemHooks {
+            setupHotkeys()
+            setupEscapeKeyMonitor()
+            setupModifierKeyMonitor()
+        } else {
+            Log.app.debug("Skipping global hotkey and key monitor setup in test environment")
+        }
+        observeSettings()
+        setupNotifications()
+    }
+    
+    private func setupNotifications() {
+        NotificationCenter.default.addObserver(
+            forName: .switchModel,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self = self,
+                  let modelName = notification.userInfo?["modelName"] as? String else {
+                return
+            }
+            Task {
+                await self.switchToModel(named: modelName)
+            }
+        }
+        
+        NotificationCenter.default.addObserver(
+            forName: .requestActiveModel,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, let activeModel = self.activeModelName else { return }
+            NotificationCenter.default.post(
+                name: .modelActiveChanged,
+                object: nil,
+                userInfo: ["modelName": activeModel]
+            )
+        }
+    }
+    
+    // MARK: - Lifecycle
+    
+    func start() async {
+        if !settingsStore.hasCompletedOnboarding {
+            showOnboarding()
+            return
+        }
+
+        seedBuiltInPresetsIfNeeded()
+        refreshStatusBarPresets()
+
+        splashController.show()
+        
+        await startNormalOperation()
+        
+        splashController.dismiss { [weak self] in
+            self?.mainWindowController.show()
+        }
+    }
+    
+    private func showOnboarding() {
+        onboardingController.showOnboarding(
+            settings: settingsStore,
+            modelManager: modelManager,
+            transcriptionService: transcriptionService,
+            permissionManager: permissionManager,
+            onComplete: { [weak self] in
+                Task { @MainActor in
+                    await self?.finishPostOnboardingSetup()
+                    self?.mainWindowController.show()
+                    self?.showWelcomePopoverAfterDelay()
+                }
+            }
+        )
+    }
+    
+    private func showWelcomePopoverAfterDelay() {
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            statusBarController.showWelcomePopover()
+        }
+    }
+    
+    private func finishPostOnboardingSetup() async {
+        seedBuiltInPresetsIfNeeded()
+        refreshStatusBarPresets()
+        registerHotkeysFromSettings()
+
+        ensureAccessibilityPermissionForDirectInsert(trigger: "post-onboarding", showFallbackAlert: false)
+        updateVibeRuntimeStateFromSettings()
+    }
+    
+    private func seedBuiltInPresetsIfNeeded() {
+        do {
+            try promptPresetStore.seedBuiltInPresets()
+            Log.app.debug("Synced built-in prompt presets")
+        } catch {
+            Log.app.error("Failed to seed built-in presets: \(error)")
+        }
+    }
+
+    private func refreshStatusBarPresets() {
+        do {
+            let presets = try promptPresetStore.fetchAll()
+            let mapped = presets.map { (id: $0.id.uuidString, name: $0.name) }
+            statusBarController.updatePromptPresets(mapped)
+        } catch {
+            Log.app.error("Failed to refresh status bar presets: \(error)")
+        }
+    }
+
+    private func refreshStatusBarModelMenu() async {
+        let downloadedModels = await modelManager.getDownloadedModels()
+        let mappedModels = downloadedModels.map { (name: $0.name, displayName: $0.displayName) }
+        statusBarController.updateSwitchableModels(mappedModels)
+    }
+
+    private func setActiveModel(_ modelName: String) {
+        activeModelName = modelName
+        statusBarController.updateSelectedModel(modelName)
+        NotificationCenter.default.post(
+            name: .modelActiveChanged,
+            object: nil,
+            userInfo: ["modelName": modelName]
+        )
+    }
+
+    private func loadAndActivateModel(
+        named modelName: String,
+        provider: ModelManager.ModelProvider
+    ) async throws {
+        try await transcriptionService.loadModel(modelName: modelName, provider: provider)
+        setActiveModel(modelName)
+    }
+
+    private func attemptWhisperModelRepairAndReload(
+        modelName: String,
+        displayName: String
+    ) async throws {
+        Log.model.warning("Selected Whisper model failed to load, attempting repair for \(modelName)")
+
+        do {
+            try await modelManager.deleteModel(named: modelName)
+        } catch ModelManager.ModelError.modelNotFound {
+            Log.model.debug("Model \(modelName) was not present when starting repair")
+        }
+
+        splashController.setDownloading("Repairing \(displayName)...")
+        try await modelManager.downloadModel(named: modelName) { [weak self] progress in
+            Task { @MainActor in
+                self?.splashController.updateProgress(progress)
+            }
+        }
+
+        splashController.setLoading("Loading \(displayName)...")
+        try await loadAndActivateModel(named: modelName, provider: .whisperKit)
+    }
+
+    private func handleModelLoadError(_ error: Error, context: String) {
+        self.error = error
+        Log.app.error("\(context): \(error)")
+
+        let errorMessage = (error as? LocalizedError)?.errorDescription ?? ""
+        if errorMessage.contains("timed out") {
+            AlertManager.shared.showModelTimeoutAlert()
+        }
+    }
+    
+    private func startNormalOperation() async {
+        // Sync launch at login state on startup
+        let actualLaunchAtLoginState = launchAtLoginManager.isEnabled
+        if settingsStore.launchAtLogin != actualLaunchAtLoginState {
+            settingsStore.launchAtLogin = actualLaunchAtLoginState
+            Log.app.info("Synced launch at login state: \(actualLaunchAtLoginState)")
+        }
+
+        let micStatus = permissionManager.checkPermissionStatus()
+        if micStatus == .denied || micStatus == .restricted {
+            Log.app.warning("Microphone permission denied - recording will not work")
+            AlertManager.shared.showMicrophonePermissionAlert()
+        } else if micStatus == .notDetermined {
+            Log.app.info("Microphone permission not determined at launch; request deferred until recording starts")
+        }
+
+        ensureAccessibilityPermissionForDirectInsert(trigger: "startup", showFallbackAlert: false)
+
+        var modelName = settingsStore.selectedModel
+
+        if !modelManager.availableModels.contains(where: { $0.name == modelName }) {
+            Log.model.warning("Selected model \(modelName) is not recognized, resetting to default")
+            modelName = SettingsStore.Defaults.selectedModel
+            settingsStore.selectedModel = modelName
+        }
+
+        let selectedModel = modelManager.availableModels.first(where: { $0.name == modelName })
+        let selectedProvider = selectedModel?.provider ?? .whisperKit
+        let selectedDisplayName = selectedModel?.displayName ?? modelName
+        
+        await modelManager.refreshDownloadedModels()
+        let modelExists = modelManager.isModelDownloaded(modelName)
+        
+        if modelExists {
+            splashController.setLoading("Loading model...")
+            Log.model.info("Model \(modelName) found, loading...")
+            do {
+                try await loadAndActivateModel(named: modelName, provider: selectedProvider)
+                Log.model.info("Model loaded successfully")
+            } catch {
+                if selectedProvider == .whisperKit {
+                    do {
+                        try await attemptWhisperModelRepairAndReload(
+                            modelName: modelName,
+                            displayName: selectedDisplayName
+                        )
+                        Log.model.info("Model repaired and loaded successfully")
+                    } catch {
+                        handleModelLoadError(error, context: "Failed to repair transcription model")
+                    }
+                } else {
+                    handleModelLoadError(error, context: "Failed to load transcription model")
+                }
+            }
+        } else {
+            // Model missing - check if any model is available for fallback
+            let downloadedModels = await modelManager.getDownloadedModels()
+            
+            if let fallbackModel = downloadedModels.first {
+                Log.model.info("Selected model \(modelName) not found, falling back to \(fallbackModel.name)")
+                splashController.setLoading("Using \(fallbackModel.displayName)...")
+                settingsStore.selectedModel = fallbackModel.name
+                do {
+                    try await loadAndActivateModel(named: fallbackModel.name, provider: fallbackModel.provider)
+                    Log.model.info("Fallback model loaded successfully")
+                } catch {
+                    handleModelLoadError(error, context: "Failed to load fallback model")
+                }
+            } else {
+                // No models available - download the selected one
+                splashController.setDownloading("Downloading \(modelName)...")
+                Log.model.info("Model \(modelName) not found, downloading...")
+                
+                do {
+                    try await modelManager.downloadModel(named: modelName) { [weak self] progress in
+                        Task { @MainActor in
+                            self?.splashController.updateProgress(progress)
+                        }
+                    }
+                    splashController.setLoading("Loading model...")
+                    Log.model.info("Model downloaded, loading...")
+                    try await loadAndActivateModel(named: modelName, provider: selectedProvider)
+                    Log.model.info("Model loaded successfully")
+                } catch {
+                    handleModelLoadError(error, context: "Failed to download/load model")
+                }
+            }
+        }
+
+        // Load recent transcripts for the menu
+        updateRecentTranscriptsMenu()
+        await refreshStatusBarModelMenu()
+        
+        updateFloatingIndicatorVisibility()
+
+        updateVibeRuntimeStateFromSettings()
+    }
+
+    // MARK: - Hotkey Setup
+    
+    private func setupHotkeys() {
+        registerHotkeysFromSettings()
+    }
+    
+    private func registerHotkeysFromSettings() {
+        guard enableSystemHooks else { return }
+
+        hotkeyManager.unregisterAll()
+        reportedHotkeyConflicts.removeAll()
+        guard HotkeyRegistrationState.shouldRegisterHotkeys(hasCompletedOnboarding: settingsStore.hasCompletedOnboarding) else {
+            Log.hotkey.info("Skipping hotkey registration until onboarding is complete")
+            return
+        }
+
+        var registrationState = HotkeyRegistrationState()
+
+        if !settingsStore.pushToTalkHotkey.isEmpty,
+           let binding = validatedHotkeyBinding(
+               displayName: "Push-to-Talk",
+               hotkeyString: settingsStore.pushToTalkHotkey,
+               keyCodeValue: settingsStore.pushToTalkHotkeyCode,
+               modifiersValue: settingsStore.pushToTalkHotkeyModifiers
+           ) {
+            if canRegisterHotkey(
+                identifier: "push-to-talk",
+                displayName: "Push-to-Talk",
+                hotkeyString: settingsStore.pushToTalkHotkey,
+                keyCode: binding.keyCode,
+                modifiers: binding.modifiers,
+                registrationState: &registrationState
+            ) {
+                let didRegister = hotkeyManager.registerHotkey(
+                    keyCode: binding.keyCode,
+                    modifiers: binding.modifiers,
+                    identifier: "push-to-talk",
+                    mode: .pushToTalk,
+                    onKeyDown: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handlePushToTalkStart()
+                        }
+                    },
+                    onKeyUp: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handlePushToTalkEnd()
+                        }
+                    }
+                )
+
+                if !didRegister {
+                    handleHotkeyRegistrationFailure(displayName: "Push-to-Talk", hotkeyString: settingsStore.pushToTalkHotkey)
+                }
+            }
+        }
+
+        if !settingsStore.toggleHotkey.isEmpty,
+           let binding = validatedHotkeyBinding(
+               displayName: "Toggle Recording",
+               hotkeyString: settingsStore.toggleHotkey,
+               keyCodeValue: settingsStore.toggleHotkeyCode,
+               modifiersValue: settingsStore.toggleHotkeyModifiers
+           ) {
+            if canRegisterHotkey(
+                identifier: "toggle-recording",
+                displayName: "Toggle Recording",
+                hotkeyString: settingsStore.toggleHotkey,
+                keyCode: binding.keyCode,
+                modifiers: binding.modifiers,
+                registrationState: &registrationState
+            ) {
+                let didRegister = hotkeyManager.registerHotkey(
+                    keyCode: binding.keyCode,
+                    modifiers: binding.modifiers,
+                    identifier: "toggle-recording",
+                    mode: .toggle,
+                    onKeyDown: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handleToggleRecording(source: .hotkeyToggle)
+                        }
+                    },
+                    onKeyUp: nil
+                )
+
+                if !didRegister {
+                    handleHotkeyRegistrationFailure(displayName: "Toggle Recording", hotkeyString: settingsStore.toggleHotkey)
+                }
+            }
+        }
+
+        if !settingsStore.copyLastTranscriptHotkey.isEmpty,
+           let binding = validatedHotkeyBinding(
+               displayName: "Copy Last Transcript",
+               hotkeyString: settingsStore.copyLastTranscriptHotkey,
+               keyCodeValue: settingsStore.copyLastTranscriptHotkeyCode,
+               modifiersValue: settingsStore.copyLastTranscriptHotkeyModifiers
+           ) {
+            Log.hotkey.info("Registering copy-last-transcript: keyCode=\(binding.keyCode), modifiers=0x\(String(binding.modifiers.rawValue, radix: 16)), string=\(self.settingsStore.copyLastTranscriptHotkey)")
+
+            if canRegisterHotkey(
+                identifier: "copy-last-transcript",
+                displayName: "Copy Last Transcript",
+                hotkeyString: settingsStore.copyLastTranscriptHotkey,
+                keyCode: binding.keyCode,
+                modifiers: binding.modifiers,
+                registrationState: &registrationState
+            ) {
+                let didRegister = hotkeyManager.registerHotkey(
+                    keyCode: binding.keyCode,
+                    modifiers: binding.modifiers,
+                    identifier: "copy-last-transcript",
+                    mode: .toggle,
+                    onKeyDown: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handleCopyLastTranscript()
+                        }
+                    },
+                    onKeyUp: nil
+                )
+
+                if !didRegister {
+                    handleHotkeyRegistrationFailure(displayName: "Copy Last Transcript", hotkeyString: settingsStore.copyLastTranscriptHotkey)
+                }
+            }
+        }
+
+        if !settingsStore.quickCapturePTTHotkey.isEmpty,
+           let binding = validatedHotkeyBinding(
+               displayName: "Note Capture (Push-to-Talk)",
+               hotkeyString: settingsStore.quickCapturePTTHotkey,
+               keyCodeValue: settingsStore.quickCapturePTTHotkeyCode,
+               modifiersValue: settingsStore.quickCapturePTTHotkeyModifiers
+           ) {
+            Log.hotkey.info("Registering quick-capture-ptt: keyCode=\(binding.keyCode), modifiers=0x\(String(binding.modifiers.rawValue, radix: 16)), string=\(self.settingsStore.quickCapturePTTHotkey)")
+
+            if canRegisterHotkey(
+                identifier: "quick-capture-ptt",
+                displayName: "Note Capture (Push-to-Talk)",
+                hotkeyString: settingsStore.quickCapturePTTHotkey,
+                keyCode: binding.keyCode,
+                modifiers: binding.modifiers,
+                registrationState: &registrationState
+            ) {
+                let didRegister = hotkeyManager.registerHotkey(
+                    keyCode: binding.keyCode,
+                    modifiers: binding.modifiers,
+                    identifier: "quick-capture-ptt",
+                    mode: .pushToTalk,
+                    onKeyDown: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handleQuickCapturePTTStart()
+                        }
+                    },
+                    onKeyUp: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handleQuickCapturePTTEnd()
+                        }
+                    }
+                )
+
+                if !didRegister {
+                    handleHotkeyRegistrationFailure(displayName: "Note Capture (Push-to-Talk)", hotkeyString: settingsStore.quickCapturePTTHotkey)
+                }
+            }
+        }
+
+        if !settingsStore.quickCaptureToggleHotkey.isEmpty,
+           let binding = validatedHotkeyBinding(
+               displayName: "Note Capture (Toggle)",
+               hotkeyString: settingsStore.quickCaptureToggleHotkey,
+               keyCodeValue: settingsStore.quickCaptureToggleHotkeyCode,
+               modifiersValue: settingsStore.quickCaptureToggleHotkeyModifiers
+           ) {
+            Log.hotkey.info("Registering quick-capture-toggle: keyCode=\(binding.keyCode), modifiers=0x\(String(binding.modifiers.rawValue, radix: 16)), string=\(self.settingsStore.quickCaptureToggleHotkey)")
+            if canRegisterHotkey(
+                identifier: "quick-capture-toggle",
+                displayName: "Note Capture (Toggle)",
+                hotkeyString: settingsStore.quickCaptureToggleHotkey,
+                keyCode: binding.keyCode,
+                modifiers: binding.modifiers,
+                registrationState: &registrationState
+            ) {
+                let didRegister = hotkeyManager.registerHotkey(
+                    keyCode: binding.keyCode,
+                    modifiers: binding.modifiers,
+                    identifier: "quick-capture-toggle",
+                    mode: .toggle,
+                    onKeyDown: { [weak self] in
+                        Task { @MainActor in
+                            await self?.handleQuickCaptureToggle()
+                        }
+                    },
+                    onKeyUp: nil
+                )
+                if !didRegister {
+                    handleHotkeyRegistrationFailure(displayName: "Note Capture (Toggle)", hotkeyString: settingsStore.quickCaptureToggleHotkey)
+                }
+            }
+    }
+    }
+    private func validatedHotkeyBinding(
+        displayName: String,
+        hotkeyString: String,
+        keyCodeValue: Int,
+        modifiersValue: Int
+    ) -> (keyCode: UInt32, modifiers: HotkeyManager.ModifierFlags)? {
+        guard let keyCode = UInt32(exactly: keyCodeValue),
+              let modifiersRawValue = UInt32(exactly: modifiersValue) else {
+            Log.hotkey.error("Invalid hotkey values for \(displayName, privacy: .public): string=\(hotkeyString, privacy: .public), keyCode=\(keyCodeValue), modifiers=\(modifiersValue)")
+            AlertManager.shared.showGenericErrorAlert(
+                title: "Invalid Hotkey Configuration",
+                message: "The saved hotkey for \(displayName) is invalid. Re-record this hotkey in Settings."
+            )
+            return nil
+        }
+        return (keyCode: keyCode, modifiers: HotkeyManager.ModifierFlags(rawValue: modifiersRawValue))
+    }
+    private func handleHotkeyRegistrationFailure(displayName: String, hotkeyString: String) {
+        Log.hotkey.error("Failed to register hotkey for \(displayName, privacy: .public): \(hotkeyString, privacy: .public)")
+        AlertManager.shared.showGenericErrorAlert(
+            title: "Hotkey Registration Failed",
+            message: "Could not register '\(hotkeyString)' for \(displayName). Choose a different shortcut in Settings."
+        )
+    }
+
+    private func canRegisterHotkey(
+        identifier: String,
+        displayName: String,
+        hotkeyString: String,
+        keyCode: UInt32,
+        modifiers: HotkeyManager.ModifierFlags,
+        registrationState: inout HotkeyRegistrationState
+    ) -> Bool {
+        if let conflict = registrationState.register(
+            identifier: identifier,
+            keyCode: keyCode,
+            modifiers: modifiers.rawValue
+        ) {
+            let existingDisplayName = hotkeyDisplayName(for: conflict.existingIdentifier)
+            let conflictKey = conflict.conflictKey
+
+            Log.hotkey.error(
+                "Hotkey conflict detected for \(hotkeyString, privacy: .public): \(existingDisplayName, privacy: .public) conflicts with \(displayName, privacy: .public). Ignoring \(displayName, privacy: .public)"
+            )
+
+            if !reportedHotkeyConflicts.contains(conflictKey) {
+                reportedHotkeyConflicts.insert(conflictKey)
+                AlertManager.shared.showHotkeyConflictAlert(
+                    hotkey: hotkeyString,
+                    firstAction: existingDisplayName,
+                    secondAction: displayName
+                )
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    private func hotkeyDisplayName(for identifier: String) -> String {
+        switch identifier {
+        case "toggle-recording":
+            return "Toggle Recording"
+        case "push-to-talk":
+            return "Push-to-Talk"
+        case "copy-last-transcript":
+            return "Copy Last Transcript"
+        case "quick-capture-ptt":
+            return "Note Capture (Push-to-Talk)"
+        case "quick-capture-toggle":
+            return "Note Capture (Toggle)"
+        default:
+            return identifier
+        }
+    }
+    
+    // MARK: - Settings Observation
+    
+    private func currentSettingsObservationSnapshot() -> SettingsObservationSnapshot {
+        SettingsObservationSnapshot(
+            outputMode: settingsStore.outputMode,
+            selectedInputDeviceUID: settingsStore.selectedInputDeviceUID,
+            floatingIndicatorEnabled: settingsStore.floatingIndicatorEnabled,
+            floatingIndicatorType: settingsStore.floatingIndicatorType,
+            aiEnhancementEnabled: settingsStore.aiEnhancementEnabled,
+            enableUIContext: settingsStore.enableUIContext,
+            vibeLiveSessionEnabled: settingsStore.vibeLiveSessionEnabled,
+            hotkeys: HotkeySettingsSnapshot(
+                hasCompletedOnboarding: settingsStore.hasCompletedOnboarding,
+                pushToTalk: HotkeyBindingSnapshot(
+                    hotkey: settingsStore.pushToTalkHotkey,
+                    keyCode: settingsStore.pushToTalkHotkeyCode,
+                    modifiers: settingsStore.pushToTalkHotkeyModifiers
+                ),
+                toggle: HotkeyBindingSnapshot(
+                    hotkey: settingsStore.toggleHotkey,
+                    keyCode: settingsStore.toggleHotkeyCode,
+                    modifiers: settingsStore.toggleHotkeyModifiers
+                ),
+                copyLastTranscript: HotkeyBindingSnapshot(
+                    hotkey: settingsStore.copyLastTranscriptHotkey,
+                    keyCode: settingsStore.copyLastTranscriptHotkeyCode,
+                    modifiers: settingsStore.copyLastTranscriptHotkeyModifiers
+                ),
+                quickCapturePTT: HotkeyBindingSnapshot(
+                    hotkey: settingsStore.quickCapturePTTHotkey,
+                    keyCode: settingsStore.quickCapturePTTHotkeyCode,
+                    modifiers: settingsStore.quickCapturePTTHotkeyModifiers
+                ),
+                quickCaptureToggle: HotkeyBindingSnapshot(
+                    hotkey: settingsStore.quickCaptureToggleHotkey,
+                    keyCode: settingsStore.quickCaptureToggleHotkeyCode,
+                    modifiers: settingsStore.quickCaptureToggleHotkeyModifiers
+                )
+            )
+        )
+    }
+    private func observeSettings() {
+        settingsStore.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    guard !self.settingsStore.isApplyingHotkeyUpdate else { return }
+
+                    let snapshot = self.currentSettingsObservationSnapshot()
+                    let previousSnapshot = self.lastObservedSettingsSnapshot ?? snapshot
+                    self.lastObservedSettingsSnapshot = snapshot
+
+                    if previousSnapshot.outputMode != snapshot.outputMode {
+                        let mode: OutputMode = snapshot.outputMode == "clipboard" ? .clipboard : .directInsert
+                        self.outputManager.setOutputMode(mode)
+                        if mode == .directInsert {
+                            self.ensureAccessibilityPermissionForDirectInsert(trigger: "settings-change", showFallbackAlert: true)
+                        }
+                    }
+
+                    if previousSnapshot.selectedInputDeviceUID != snapshot.selectedInputDeviceUID {
+                        self.audioRecorder.setPreferredInputDeviceUID(snapshot.selectedInputDeviceUID)
+                    }
+
+                    if previousSnapshot.floatingIndicatorEnabled != snapshot.floatingIndicatorEnabled
+                        || previousSnapshot.floatingIndicatorType != snapshot.floatingIndicatorType {
+                        self.updateFloatingIndicatorVisibility()
+                    }
+
+                    if previousSnapshot.hotkeys != snapshot.hotkeys {
+                        self.registerHotkeysFromSettings()
+                        self.pillFloatingIndicatorController.updateStartRecordingHotkey(self.settingsStore.toggleHotkey)
+                    }
+
+                    self.statusBarController.updateDynamicItems()
+                    if self.isRecording {
+                        if self.shouldRunLiveContextSession() {
+                            self.startLiveContextSessionIfNeeded(initialSnapshot: self.capturedSnapshot)
+                        } else {
+                            self.stopLiveContextSession()
+                        }
+                    } else if previousSnapshot.aiEnhancementEnabled != snapshot.aiEnhancementEnabled
+                        || previousSnapshot.enableUIContext != snapshot.enableUIContext
+                        || previousSnapshot.vibeLiveSessionEnabled != snapshot.vibeLiveSessionEnabled {
+                        self.updateVibeRuntimeStateFromSettings()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+    
+    private func updateFloatingIndicatorVisibility() {
+        guard !isRecording && !isProcessing else { return }
+
+        guard !isPillIndicatorTemporarilyHidden() else {
+            pillFloatingIndicatorController.hide()
+            return
+        }
+
+        if settingsStore.floatingIndicatorEnabled &&
+           settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+            pillFloatingIndicatorController.showTab()
+        } else {
+            pillFloatingIndicatorController.hide()
+        }
+    }
+
+    private func isPillIndicatorTemporarilyHidden() -> Bool {
+        guard let hiddenUntil = pillIndicatorHiddenUntil else { return false }
+        if Date() >= hiddenUntil {
+            pillIndicatorHiddenUntil = nil
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Live Session Context
+
+    private func shouldRunLiveContextSession() -> Bool {
+        settingsStore.aiEnhancementEnabled &&
+            settingsStore.enableUIContext &&
+            settingsStore.vibeLiveSessionEnabled
+    }
+
+    private func updateVibeRuntimeStateFromSettings() {
+        guard settingsStore.aiEnhancementEnabled else {
+            settingsStore.updateVibeRuntimeState(.degraded, detail: "AI enhancement is disabled.")
+            return
+        }
+
+        guard settingsStore.enableUIContext else {
+            settingsStore.updateVibeRuntimeState(.degraded, detail: "Vibe mode is disabled.")
+            return
+        }
+
+        guard settingsStore.vibeLiveSessionEnabled else {
+            settingsStore.updateVibeRuntimeState(.limited, detail: "Live session updates are disabled.")
+            return
+        }
+
+        if let contextSessionState {
+            let detail = contextEngineService.deriveRuntimeDetail(
+                for: contextSessionState.latestSnapshot,
+                runtimeState: contextSessionState.runtimeState
+            )
+            settingsStore.updateVibeRuntimeState(contextSessionState.runtimeState, detail: detail)
+            return
+        }
+
+        if permissionManager.checkAccessibilityPermission() {
+            settingsStore.updateVibeRuntimeState(.ready, detail: "Ready for live session context.")
+        } else {
+            settingsStore.updateVibeRuntimeState(.limited, detail: "Accessibility permission not granted. Using limited context.")
+        }
+    }
+
+    private func deriveWorkspaceRoots(
+        routingSignal: PromptRoutingSignal?,
+        snapshot: ContextSnapshot?
+    ) -> [String] {
+        var roots: [String] = []
+
+        if let workspacePath = routingSignal?.workspacePath,
+           !workspacePath.isEmpty {
+            roots.append(workspacePath)
+        } else if let documentPath = snapshot?.appContext?.documentPath,
+                  !documentPath.isEmpty {
+            let parent = (documentPath as NSString).deletingLastPathComponent
+            if !parent.isEmpty {
+                roots.append(parent)
+            }
+        }
+
+        return mergeUniqueContextSignals(roots)
+    }
+
+    private func mergeUniqueContextSignals(_ groups: [String]..., limit: Int = 8) -> [String] {
+        var seen = Set<String>()
+        var merged: [String] = []
+
+        for group in groups {
+            for value in group {
+                let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !normalized.isEmpty else { continue }
+                if seen.insert(normalized).inserted {
+                    merged.append(normalized)
+                }
+                if merged.count >= limit {
+                    return merged
+                }
+            }
+        }
+
+        return merged
+    }
+
+    private func buildSessionTransitionSignature(
+        snapshot: ContextSnapshot,
+        activeFilePath: String?,
+        workspacePath: String?
+    ) -> String {
+        let signature = snapshot.transitionSignature
+        return [
+            signature.bundleIdentifier,
+            signature.windowTitle,
+            signature.focusedElementRole,
+            signature.documentPath,
+            signature.selectedText,
+            activeFilePath,
+            workspacePath
+        ]
+        .map { $0?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+        .joined(separator: "|")
+    }
+
+    private func shouldAppendTransition(
+        signature: String,
+        trigger: ContextSessionUpdateTrigger,
+        in session: ContextSessionState
+    ) -> Bool {
+        guard trigger != .recordingStart else { return true }
+        guard let lastSignature = session.transitions.last?.transitionSignature else { return true }
+        return lastSignature != signature
+    }
+
+    private func currentLiveSessionContext() -> AIEnhancementService.LiveSessionContext? {
+        guard let contextSessionState else { return nil }
+
+        let enrichment = contextSessionState.latestAdapterEnrichment
+        let latestTransition = contextSessionState.transitions.last
+
+        let fileTagCandidates = mergeUniqueContextSignals(
+            enrichment?.fileTagCandidates ?? [],
+            contextSessionState.transitions.compactMap { $0.activeFilePath },
+            contextSessionState.transitions.flatMap { $0.contextTags }
+        )
+
+        return AIEnhancementService.LiveSessionContext(
+            runtimeState: contextSessionState.runtimeState,
+            latestAppName: contextSessionState.latestSnapshot.appContext?.appName,
+            latestWindowTitle: contextSessionState.latestSnapshot.appContext?.windowTitle,
+            activeFilePath: latestTransition?.activeFilePath ?? enrichment?.activeFilePath ?? contextSessionState.latestSnapshot.appContext?.documentPath,
+            activeFileConfidence: latestTransition?.activeFileConfidence ?? enrichment?.activeFileConfidence ?? 0,
+            workspacePath: latestTransition?.workspacePath ?? contextSessionState.latestRoutingSignal.workspacePath ?? enrichment?.workspacePath,
+            workspaceConfidence: latestTransition?.workspaceConfidence ?? enrichment?.workspaceConfidence ?? 0,
+            fileTagCandidates: fileTagCandidates,
+            styleSignals: enrichment?.styleSignals ?? [],
+            codingSignals: enrichment?.codingSignals ?? [],
+            transitions: contextSessionState.transitions
+        ).bounded()
+    }
+
+    private func startLiveContextSessionIfNeeded(initialSnapshot: ContextSnapshot?) {
+        guard isRecording else { return }
+        guard shouldRunLiveContextSession() else {
+            stopLiveContextSession()
+            updateVibeRuntimeStateFromSettings()
+            return
+        }
+
+        installContextSessionObserversIfNeeded()
+
+        if contextSessionPollTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: contextSessionPollInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    guard self.isRecording, self.shouldRunLiveContextSession() else { return }
+                    await self.updateContextSession(trigger: .poll)
+                }
+            }
+            timer.tolerance = 0.2
+            RunLoop.main.add(timer, forMode: .common)
+            contextSessionPollTimer = timer
+        }
+
+        if contextSessionState == nil {
+            Task { @MainActor in
+                await self.updateContextSession(trigger: .recordingStart, snapshotOverride: initialSnapshot)
+            }
+        }
+    }
+
+    private func stopLiveContextSession() {
+        contextSessionPollTimer?.invalidate()
+        contextSessionPollTimer = nil
+        removeContextSessionObserversIfNeeded()
+        contextSessionState = nil
+        lastFocusOrWindowUpdateAt = nil
+    }
+    private func suspendLiveContextSessionUpdates() {
+        contextSessionPollTimer?.invalidate()
+        contextSessionPollTimer = nil
+        removeContextSessionObserversIfNeeded()
+    }
+
+    private func installContextSessionObserversIfNeeded() {
+        guard contextSessionAppActivationObserver == nil else { return }
+
+        contextSessionAppActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.isRecording, self.shouldRunLiveContextSession() else { return }
+                await self.updateContextSession(trigger: .frontmostAppChange)
+            }
+        }
+    }
+
+    private func removeContextSessionObserversIfNeeded() {
+        if let contextSessionAppActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(contextSessionAppActivationObserver)
+            self.contextSessionAppActivationObserver = nil
+        }
+    }
+
+    private func scheduleFocusOrWindowContextRefreshIfNeeded() {
+        guard isRecording, shouldRunLiveContextSession() else { return }
+
+        let now = Date()
+        if let lastFocusOrWindowUpdateAt,
+           now.timeIntervalSince(lastFocusOrWindowUpdateAt) < contextSessionFocusUpdateThrottle {
+            return
+        }
+
+        lastFocusOrWindowUpdateAt = now
+        Task { @MainActor in
+            await self.updateContextSession(trigger: .focusOrWindowChange)
+        }
+    }
+
+    private func updateContextSession(
+        trigger: ContextSessionUpdateTrigger,
+        snapshotOverride: ContextSnapshot? = nil
+    ) async {
+        guard isRecording else { return }
+        guard settingsStore.enableUIContext else { return }
+
+        let clipboardText = settingsStore.enableClipboardContext ? capturedContext?.clipboardText : nil
+        let snapshot = snapshotOverride ?? contextEngineService.captureSnapshot(clipboardText: clipboardText)
+        capturedSnapshot = snapshot
+
+        let routingSignal = PromptRoutingSignal.from(
+            snapshot: snapshot,
+            adapterRegistry: appContextAdapterRegistry
+        )
+        capturedRoutingSignal = routingSignal
+        _ = promptRoutingResolver.resolve(signal: routingSignal)
+
+        var adapterCapabilities: AppAdapterCapabilities?
+        var adapterEnrichment: AppRuntimeEnrichment?
+
+        if let bundleIdentifier = snapshot.appContext?.bundleIdentifier {
+            let adapter = appContextAdapterRegistry.adapter(for: bundleIdentifier)
+            adapterCapabilities = adapter.capabilities
+            adapterEnrichment = appContextAdapterRegistry.enrichment(for: snapshot, routingSignal: routingSignal)
+        }
+
+        capturedAdapterCapabilities = adapterCapabilities
+
+        let workspaceRoots = deriveWorkspaceRoots(routingSignal: routingSignal, snapshot: snapshot)
+        let workspaceInsights = await mentionRewriteService.deriveWorkspaceInsights(
+            workspaceRoots: workspaceRoots,
+            activeDocumentPath: snapshot.appContext?.documentPath
+        )
+
+        let activeFilePath = workspaceInsights.activeDocumentRelativePath
+            ?? adapterEnrichment?.activeFilePath
+            ?? snapshot.appContext?.documentPath
+
+        let activeFileConfidence = max(
+            workspaceInsights.activeDocumentConfidence,
+            adapterEnrichment?.activeFileConfidence ?? 0
+        )
+
+        let workspacePath = routingSignal.workspacePath
+            ?? workspaceInsights.normalizedWorkspaceRoots.first
+            ?? adapterEnrichment?.workspacePath
+
+        let workspaceConfidence = max(
+            workspaceInsights.workspaceConfidence,
+            adapterEnrichment?.workspaceConfidence ?? 0
+        )
+
+        let contextTags = mergeUniqueContextSignals(
+            workspaceInsights.fileTagCandidates,
+            adapterEnrichment?.fileTagCandidates ?? [],
+            adapterEnrichment?.styleSignals ?? [],
+            adapterEnrichment?.codingSignals ?? []
+        )
+
+        let transitionSignature = buildSessionTransitionSignature(
+            snapshot: snapshot,
+            activeFilePath: activeFilePath,
+            workspacePath: workspacePath
+        )
+
+        let runtimeState = contextEngineService.deriveRuntimeState(
+            for: snapshot,
+            adapterCapabilities: adapterCapabilities
+        )
+
+        let transition = ContextSessionTransition(
+            timestamp: snapshot.timestamp,
+            trigger: trigger,
+            snapshot: snapshot,
+            activeFilePath: activeFilePath,
+            activeFileConfidence: activeFileConfidence,
+            workspacePath: workspacePath,
+            workspaceConfidence: workspaceConfidence,
+            outputMode: settingsStore.outputMode,
+            contextTags: contextTags,
+            transitionSignature: transitionSignature
+        )
+
+        if var contextSessionState {
+            contextSessionState.latestSnapshot = snapshot
+            contextSessionState.latestRoutingSignal = routingSignal
+            contextSessionState.latestAdapterCapabilities = adapterCapabilities
+            contextSessionState.latestAdapterEnrichment = adapterEnrichment
+            contextSessionState.runtimeState = runtimeState
+
+            if shouldAppendTransition(
+                signature: transitionSignature,
+                trigger: trigger,
+                in: contextSessionState
+            ) {
+                contextSessionState.appendTransition(transition)
+            }
+
+            self.contextSessionState = contextSessionState
+        } else {
+            self.contextSessionState = ContextSessionState(
+                startedAt: recordingStartTime ?? Date(),
+                latestSnapshot: snapshot,
+                latestRoutingSignal: routingSignal,
+                latestAdapterCapabilities: adapterCapabilities,
+                latestAdapterEnrichment: adapterEnrichment,
+                runtimeState: runtimeState,
+                transitions: [transition]
+            )
+        }
+
+        let runtimeDetail = contextEngineService.deriveRuntimeDetail(
+            for: snapshot,
+            runtimeState: runtimeState
+        )
+        settingsStore.updateVibeRuntimeState(runtimeState, detail: runtimeDetail)
+    }
+
+    
+    // MARK: - Recording Flow
+    
+    private func handlePushToTalkStart() async {
+        guard !isRecording && !isProcessing else { return }
+        
+        do {
+            try await startRecording(source: .hotkeyPushToTalk)
+        } catch {
+            self.error = error
+            audioRecorder.resetAudioEngine()
+            Log.app.error("Failed to start recording: \(error)")
+            handleRecordingStartFailure(error, source: .hotkeyPushToTalk)
+        }
+    }
+    
+    private func handlePushToTalkEnd() async {
+        guard isRecording else { return }
+        
+        do {
+            try await stopRecordingAndTranscribe()
+        } catch {
+            self.error = error
+            audioRecorder.resetAudioEngine()
+            Log.app.error("Failed to stop recording: \(error)")
+        }
+    }
+
+    // MARK: - Quick Capture Handlers (Push-to-Talk)
+
+    private func handleQuickCapturePTTStart() async {
+        guard !isRecording && !isProcessing else { return }
+
+        isQuickCaptureMode = true
+        quickCaptureTranscription = nil
+
+        do {
+            try await startRecording(source: .hotkeyQuickCapturePTT)
+        } catch {
+            self.error = error
+            isQuickCaptureMode = false
+            audioRecorder.resetAudioEngine()
+            Log.app.error("Failed to start quick capture recording: \(error)")
+            handleRecordingStartFailure(error, source: .hotkeyQuickCapturePTT)
+        }
+    }
+
+    private func handleQuickCapturePTTEnd() async {
+        guard isRecording && isQuickCaptureMode else { return }
+
+        do {
+            if let enhancedNote = try await stopRecordingAndTranscribeForQuickCapture() {
+                openNoteEditorWithEnhancedNote(enhancedNote)
+            }
+        } catch {
+            self.error = error
+            audioRecorder.resetAudioEngine()
+            Log.app.error("Failed to stop quick capture recording: \(error)")
+        }
+
+        isQuickCaptureMode = false
+    }
+
+    // MARK: - Quick Capture Handlers (Toggle)
+
+    private func handleQuickCaptureToggle() async {
+        if isRecording && isQuickCaptureMode {
+            do {
+                if let enhancedNote = try await stopRecordingAndTranscribeForQuickCapture() {
+                    openNoteEditorWithEnhancedNote(enhancedNote)
+                }
+            } catch {
+                self.error = error
+                audioRecorder.resetAudioEngine()
+                Log.app.error("Failed to stop quick capture recording: \(error)")
+            }
+            isQuickCaptureMode = false
+        } else if !isRecording && !isProcessing {
+            isQuickCaptureMode = true
+            quickCaptureTranscription = nil
+
+            do {
+                try await startRecording(source: .hotkeyQuickCaptureToggle)
+            } catch {
+                self.error = error
+                isQuickCaptureMode = false
+                audioRecorder.resetAudioEngine()
+                Log.app.error("Failed to start quick capture recording: \(error)")
+                handleRecordingStartFailure(error, source: .hotkeyQuickCaptureToggle)
+            }
+        }
+    }
+
+    private func stopRecordingAndTranscribeForQuickCapture() async throws -> AIEnhancementService.EnhancedNote? {
+        guard recordingStartTime != nil else {
+            Log.app.warning("stopRecordingAndTranscribeForQuickCapture called but recordingStartTime is nil")
+            return nil
+        }
+
+        isRecording = false
+        mediaPauseService.endRecordingSession()
+        suspendLiveContextSessionUpdates()
+        isProcessing = true
+        var didResetProcessingState = false
+
+        statusBarController.setProcessingState()
+
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.stopRecording()
+            } else {
+                floatingIndicatorController.stopRecording()
+            }
+        }
+
+        defer {
+            if !didResetProcessingState {
+                resetProcessingState()
+            }
+        }
+
+        let audioData: Data
+        do {
+            audioData = try await audioRecorder.stopRecording()
+        } catch {
+            Log.app.error("Failed to stop recording: \(error)")
+            throw error
+        }
+
+        guard !audioData.isEmpty else {
+            Log.app.warning("No audio data recorded")
+            handleNoSpeechDetected(context: "quick-capture")
+            return nil
+        }
+
+        let transcribedText: String
+        do {
+            transcribedText = try await transcriptionService.transcribe(audioData: audioData)
+        } catch let error as TranscriptionService.TranscriptionError {
+            Log.app.error("Transcription failed: \(error)")
+            resetProcessingState()
+            didResetProcessingState = true
+            if case .modelNotLoaded = error {
+                AlertManager.shared.showModelNotLoadedAlert()
+            } else {
+                AlertManager.shared.showTranscriptionErrorAlert(message: error.localizedDescription)
+            }
+            throw error
+        } catch {
+            Log.app.error("Transcription failed: \(error)")
+            resetProcessingState()
+            didResetProcessingState = true
+            AlertManager.shared.showTranscriptionErrorAlert(message: error.localizedDescription)
+            throw error
+        }
+
+        var (textAfterReplacements, appliedReplacements) = try dictionaryStore.applyReplacements(to: transcribedText)
+        textAfterReplacements = normalizedTranscriptionText(textAfterReplacements)
+
+        guard !isTranscriptionEffectivelyEmpty(textAfterReplacements) else {
+            handleNoSpeechDetected(context: "quick-capture")
+            return nil
+        }
+        self.lastAppliedReplacements = appliedReplacements
+
+        if !appliedReplacements.isEmpty {
+            Log.app.info("Applied \(appliedReplacements.count) dictionary replacements")
+        }
+
+        if settingsStore.aiEnhancementEnabled,
+           let apiEndpoint = settingsStore.apiEndpoint,
+           let apiKey = settingsStore.loadAPIKey(for: settingsStore.currentAIProvider) {
+            do {
+                let notePrompt = settingsStore.noteEnhancementPrompt
+                let vocabularyWords = try dictionaryStore.fetchAllVocabularyWords().map(\.word)
+                let replacementCorrections = appliedReplacements.map {
+                    AIEnhancementService.ContextMetadata.ReplacementCorrection(
+                        original: $0.original,
+                        replacement: $0.replacement
+                    )
+                }
+                let enhancementContext = AIEnhancementService.ContextMetadata(
+                    hasClipboardText: false,
+                    clipboardText: nil,
+                    hasClipboardImage: false,
+                    appContext: nil,
+                    vocabularyWords: vocabularyWords,
+                    replacementCorrections: replacementCorrections
+                )
+
+                let existingTags = (try? notesStore.getAllUniqueTags()) ?? []
+                let enhancedNote = try await aiEnhancementService.enhanceNote(
+                    content: textAfterReplacements,
+                    apiEndpoint: apiEndpoint,
+                    apiKey: apiKey,
+                    model: settingsStore.aiModel,
+                    contentPrompt: notePrompt,
+                    generateMetadata: true,
+                    existingTags: existingTags,
+                    context: enhancementContext
+                )
+                Log.app.info("Note enhancement completed: title='\(enhancedNote.title)', tags=\(enhancedNote.tags.count)")
+                let normalizedEnhancedContent = normalizedTranscriptionText(enhancedNote.content)
+                guard !isTranscriptionEffectivelyEmpty(normalizedEnhancedContent) else {
+                    handleNoSpeechDetected(context: "quick-capture")
+                    return nil
+                }
+                return AIEnhancementService.EnhancedNote(
+                    content: normalizedEnhancedContent,
+                    title: enhancedNote.title,
+                    tags: enhancedNote.tags
+                )
+            } catch {
+                Log.app.error("Note enhancement failed: \(error)")
+            }
+        }
+
+        let fallbackTitle = aiEnhancementService.generateFallbackTitle(from: textAfterReplacements)
+        return AIEnhancementService.EnhancedNote(
+            content: textAfterReplacements,
+            title: fallbackTitle,
+            tags: []
+        )
+    }
+
+    private func openNoteEditorWithEnhancedNote(_ enhancedNote: AIEnhancementService.EnhancedNote) {
+        let newNote = NoteSchema.Note(
+            title: enhancedNote.title,
+            content: enhancedNote.content,
+            tags: enhancedNote.tags,
+            sourceTranscriptionID: nil
+        )
+
+        noteEditorWindowController.show(note: newNote, isNewNote: true)
+
+        Log.app.info("Opened note editor with enhanced note")
+    }
+
+    private func handleToggleRecording(source: RecordingTriggerSource) async {
+        if isRecording {
+            do {
+                try await stopRecordingAndTranscribe()
+            } catch {
+                self.error = error
+                audioRecorder.resetAudioEngine()
+                Log.app.error("Failed to stop recording: \(error)")
+            }
+        } else if !isProcessing {
+            do {
+                try await startRecording(source: source)
+            } catch {
+                self.error = error
+                audioRecorder.resetAudioEngine()
+                Log.app.error("Failed to start recording: \(error)")
+                handleRecordingStartFailure(error, source: source)
+            }
+        }
+    }
+    
+    private func startRecording(source: RecordingTriggerSource) async throws {
+        logRecordingStartAttempt(source: source)
+
+        // If permissions were granted after launch, recreate global event taps
+        // so escape-to-cancel and modifier tracking become available mid-session.
+        ensureGlobalKeyMonitorsIfPossible()
+
+        let didStartRecording: Bool
+        do {
+            didStartRecording = try await audioRecorder.startRecording()
+        } catch {
+            Log.app.error("Audio engine failed to start: \(error)")
+            throw error
+        }
+
+        guard didStartRecording else {
+            Log.app.debug("Recording start already in progress; ignoring duplicate start request")
+            return
+        }
+
+        if settingsStore.pauseMediaOnRecording || settingsStore.muteAudioDuringRecording {
+            mediaPauseService.beginRecordingSession(
+                pauseMedia: settingsStore.pauseMediaOnRecording,
+                muteSystemAudio: settingsStore.muteAudioDuringRecording
+            )
+        }
+        
+        isRecording = true
+        recordingStartTime = Date()
+        capturedAdapterCapabilities = nil
+        capturedRoutingSignal = nil
+        contextSessionState = nil
+        lastFocusOrWindowUpdateAt = nil
+
+        if settingsStore.enableClipboardContext || settingsStore.enableUIContext {
+            let clipboardText = settingsStore.enableClipboardContext ? contextCaptureService.captureClipboardText() : nil
+            capturedContext = CapturedContext(clipboardText: clipboardText)
+
+            // Capture AX-based UI context when enabled (non-blocking)
+            var appContext: AppContextInfo? = nil
+            var captureWarnings: [ContextCaptureWarning] = []
+            if settingsStore.enableUIContext {
+                let result = contextEngineService.captureAppContext()
+                appContext = result.appContext
+                captureWarnings = result.warnings
+                if !captureWarnings.isEmpty {
+                    Log.app.debug("UI context capture warnings: \(captureWarnings.map(\.localizedDescription).joined(separator: ", "))")
+                }
+                if let ctx = appContext {
+                    Log.app.info("Captured UI context: app=\(ctx.appName), window=\(ctx.windowTitle ?? "nil")")
+                }
+            }
+
+            capturedSnapshot = ContextSnapshot(
+                timestamp: Date(),
+                appContext: appContext,
+                clipboardText: clipboardText,
+                warnings: captureWarnings
+            )
+
+            if let snapshot = capturedSnapshot {
+                let routingSignal = PromptRoutingSignal.from(
+                    snapshot: snapshot,
+                    adapterRegistry: appContextAdapterRegistry
+                )
+                capturedRoutingSignal = routingSignal
+                _ = promptRoutingResolver.resolve(signal: routingSignal)
+
+                if let bundleIdentifier = snapshot.appContext?.bundleIdentifier {
+                    let adapter = appContextAdapterRegistry.adapter(for: bundleIdentifier)
+                    capturedAdapterCapabilities = adapter.capabilities
+                    let caps = adapter.capabilities
+                    Log.context.info("Adapter context: app=\(caps.displayName) prefix=\(caps.mentionPrefix) fileMentions=\(caps.supportsFileMentions) codeContext=\(caps.supportsCodeContext) docsMentions=\(caps.supportsDocsMentions) diffContext=\(caps.supportsDiffContext) webContext=\(caps.supportsWebContext) chatHistory=\(caps.supportsChatHistory)")
+                }
+            }
+        }
+
+        if shouldRunLiveContextSession() {
+            startLiveContextSessionIfNeeded(initialSnapshot: capturedSnapshot)
+        } else {
+            updateVibeRuntimeStateFromSettings()
+        }
+
+        statusBarController.setRecordingState()
+
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.expandForRecording()
+            } else {
+                floatingIndicatorController.startRecording()
+            }
+        }
+    }
+
+    private func logRecordingStartAttempt(source: RecordingTriggerSource) {
+        recordingStartAttemptCounter += 1
+        let snapshot = permissionManager.microphoneAuthorizationSnapshot()
+        let shortVersion = Bundle.main.appShortVersionString
+        let buildVersion = Bundle.main.appBuildVersionString
+        let bundleIdentifier = Bundle.main.bundleIdentifier ?? "unknown"
+        let bundlePath = Bundle.main.bundleURL.path
+        let executablePath = Bundle.main.executableURL?.path ?? "unknown"
+        let cachedDecision = snapshot.cachedDecision.map { $0 ? "granted" : "denied" } ?? "none"
+
+        Log.app.info(
+            "recording_start_attempt id=\(self.recordingStartAttemptCounter) source=\(source.rawValue, privacy: .public) resolved=\(String(describing: snapshot.resolvedStatus), privacy: .public) avaudio=\(snapshot.audioApplicationStatus, privacy: .public) avcapture=\(snapshot.captureDeviceStatus, privacy: .public) requestedThisLaunch=\(snapshot.hasRequestedThisLaunch) cachedDecision=\(cachedDecision, privacy: .public) bundleId=\(bundleIdentifier, privacy: .public) shortVersion=\(shortVersion, privacy: .public) buildVersion=\(buildVersion, privacy: .public) pid=\(ProcessInfo.processInfo.processIdentifier) onboardingCompleted=\(self.settingsStore.hasCompletedOnboarding) bundlePath=\(bundlePath, privacy: .public) executablePath=\(executablePath, privacy: .public)"
+        )
+    }
+
+    private func normalizedTranscriptionText(_ text: String) -> String {
+        Self.normalizedTranscriptionText(text)
+    }
+
+    static func normalizedTranscriptionText(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private func isTranscriptionEffectivelyEmpty(_ text: String) -> Bool {
+        Self.isTranscriptionEffectivelyEmpty(text)
+    }
+
+    static func isTranscriptionEffectivelyEmpty(_ text: String) -> Bool {
+        let normalizedText = normalizedTranscriptionText(text)
+        if normalizedText.isEmpty {
+            return true
+        }
+        return normalizedText.caseInsensitiveCompare("[BLANK AUDIO]") == .orderedSame
+    }
+
+    static func shouldPersistHistory(outputSucceeded: Bool, text: String) -> Bool {
+        outputSucceeded && !isTranscriptionEffectivelyEmpty(text)
+    }
+
+    private func handleNoSpeechDetected(context: String) {
+        Log.app.info("No speech detected for \(context, privacy: .public); skipping output")
+        AlertManager.shared.showGenericErrorAlert(
+            title: "No Speech Detected",
+            message: "voxnote couldn't detect any speech. Try speaking closer to your microphone and record again."
+        )
+    }
+
+    private func handleRecordingStartFailure(_ error: Error, source: RecordingTriggerSource) {
+        let isHotkeySource: Bool
+        switch source {
+        case .hotkeyToggle, .hotkeyPushToTalk, .hotkeyQuickCapturePTT, .hotkeyQuickCaptureToggle:
+            isHotkeySource = true
+        default:
+            isHotkeySource = false
+        }
+
+        guard isHotkeySource,
+              let audioError = error as? AudioRecorderError,
+              case .permissionDenied = audioError else {
+            return
+        }
+
+        AlertManager.shared.showMicrophonePermissionAlert()
+    }
+    
+    private func stopRecordingAndTranscribe() async throws {
+        guard let startTime = recordingStartTime else {
+            Log.app.warning("stopRecordingAndTranscribe called but recordingStartTime is nil")
+            return
+        }
+
+        isRecording = false
+        mediaPauseService.endRecordingSession()
+        suspendLiveContextSessionUpdates()
+        isProcessing = true
+        var didResetProcessingState = false
+
+        statusBarController.setProcessingState()
+        
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.stopRecording()
+            } else {
+                floatingIndicatorController.stopRecording()
+            }
+        }
+        
+        defer {
+            if !didResetProcessingState {
+                resetProcessingState()
+            }
+        }
+
+        let audioData: Data
+        do {
+            audioData = try await audioRecorder.stopRecording()
+        } catch {
+            Log.app.error("Failed to stop recording: \(error)")
+            throw error
+        }
+        
+        guard !audioData.isEmpty else {
+            Log.app.warning("No audio data recorded")
+            handleNoSpeechDetected(context: "recording")
+            return
+        }
+        
+        let duration = Date().timeIntervalSince(startTime)
+        
+        let transcribedText: String
+        do {
+            transcribedText = try await transcriptionService.transcribe(audioData: audioData)
+        } catch let error as TranscriptionService.TranscriptionError {
+            Log.app.error("Transcription failed: \(error)")
+            resetProcessingState()
+            didResetProcessingState = true
+            if case .modelNotLoaded = error {
+                AlertManager.shared.showModelNotLoadedAlert()
+            } else {
+                AlertManager.shared.showTranscriptionErrorAlert(message: error.localizedDescription)
+            }
+            throw error
+        } catch {
+            Log.app.error("Transcription failed: \(error)")
+            resetProcessingState()
+            didResetProcessingState = true
+            AlertManager.shared.showTranscriptionErrorAlert(message: error.localizedDescription)
+            throw error
+        }
+        
+        var (textAfterReplacements, appliedReplacements) = try dictionaryStore.applyReplacements(to: transcribedText)
+        textAfterReplacements = normalizedTranscriptionText(textAfterReplacements)
+
+        guard !isTranscriptionEffectivelyEmpty(textAfterReplacements) else {
+            handleNoSpeechDetected(context: "recording")
+            return
+        }
+        self.lastAppliedReplacements = appliedReplacements
+        
+        if !appliedReplacements.isEmpty {
+            Log.app.info("Applied \(appliedReplacements.count) dictionary replacements")
+        }
+        
+        // Mention rewrite: resolve spoken file mentions to app-specific syntax
+        // Runs whenever adapter supports file mentions AND workspace roots are derivable
+        // (not gated by isCodeEditorContext — enables Antigravity and other non-IDE adapters)
+        var textAfterMentions = textAfterReplacements
+        var mentionFormattingCapabilities = capturedAdapterCapabilities
+        let derivedWorkspaceRoots = deriveWorkspaceRoots(
+            routingSignal: capturedRoutingSignal,
+            snapshot: capturedSnapshot
+        )
+        let shouldUsePlaceholderMentions = settingsStore.aiEnhancementEnabled &&
+            settingsStore.apiEndpoint != nil &&
+            settingsStore.loadAPIKey(for: settingsStore.currentAIProvider) != nil
+        if let capabilities = capturedAdapterCapabilities,
+           capabilities.supportsFileMentions {
+            let resolvedMentionFormatting = settingsStore.resolveMentionFormatting(
+                editorBundleIdentifier: capturedRoutingSignal?.appBundleIdentifier,
+                terminalProviderIdentifier: capturedRoutingSignal?.terminalProviderIdentifier,
+                adapterDefaultTemplate: capabilities.mentionTemplate,
+                adapterDefaultPrefix: capabilities.mentionPrefix
+            )
+            let effectiveCapabilities = capabilities.withMentionFormatting(
+                prefix: resolvedMentionFormatting.mentionPrefix,
+                template: resolvedMentionFormatting.mentionTemplate
+            )
+            mentionFormattingCapabilities = effectiveCapabilities
+            if !derivedWorkspaceRoots.isEmpty {
+                let rewriteResult: MentionRewriteResult
+                if shouldUsePlaceholderMentions {
+                    rewriteResult = await mentionRewriteService.rewriteToCanonicalPlaceholders(
+                        text: textAfterReplacements,
+                        capabilities: effectiveCapabilities,
+                        workspaceRoots: derivedWorkspaceRoots,
+                        activeDocumentPath: capturedSnapshot?.appContext?.documentPath
+                    )
+                } else {
+                    rewriteResult = await mentionRewriteService.rewrite(
+                        text: textAfterReplacements,
+                        capabilities: effectiveCapabilities,
+                        workspaceRoots: derivedWorkspaceRoots,
+                        activeDocumentPath: capturedSnapshot?.appContext?.documentPath
+                    )
+                }
+                textAfterMentions = rewriteResult.text
+                if rewriteResult.didRewrite {
+                    Log.app.info("Mention rewrite: \(rewriteResult.rewrittenCount) mention(s) rewritten, \(rewriteResult.preservedCount) preserved")
+                }
+            } else {
+                let adapterName = capturedAdapterCapabilities?.displayName ?? "unknown"
+                let hasDocPath = capturedSnapshot?.appContext?.documentPath != nil
+                Log.app.warning("Adapter '\(adapterName)' supports file mentions but no workspace roots derived (documentPath available: \(hasDocPath)); skipping mention rewrite")
+            }
+        }
+        
+        var finalText = normalizedTranscriptionText(textAfterMentions)
+        var originalText: String? = nil
+        var enhancedWithModel: String? = nil
+
+        if settingsStore.aiEnhancementEnabled,
+           let apiEndpoint = settingsStore.apiEndpoint,
+           let apiKey = settingsStore.loadAPIKey(for: settingsStore.currentAIProvider) {
+            do {
+                originalText = textAfterMentions
+                Log.app.info("AI enhancement enabled, saving original text before enhancement")
+                
+                var basePrompt: String
+                if let presetId = settingsStore.selectedPresetId,
+                   let presetUUID = UUID(uuidString: presetId),
+                   let allPresets = try? promptPresetStore.fetchAll(),
+                   let selectedPreset = allPresets.first(where: { $0.id == presetUUID }) {
+                    basePrompt = selectedPreset.prompt
+                } else {
+                    basePrompt = settingsStore.aiEnhancementPrompt ?? AIEnhancementService.defaultSystemPrompt
+                }
+
+                let vocabularyWords = try dictionaryStore.fetchAllVocabularyWords().map(\.word)
+                let replacementCorrections = lastAppliedReplacements.map {
+                    AIEnhancementService.ContextMetadata.ReplacementCorrection(
+                        original: $0.original,
+                        replacement: $0.replacement
+                    )
+                }
+
+                if mentionFormattingCapabilities?.supportsFileMentions == true {
+                    basePrompt += "\n\nIf the input contains file placeholders formatted as [[:relative/path.ext:]], preserve each placeholder token exactly. Do not change brackets, colons, slashes, file names, or extensions inside those tokens."
+                }
+                
+                var contextMetadata = AIEnhancementService.ContextMetadata.none
+                var clipboardText: String? = nil
+
+                var workspaceTreeSummary: String? = nil
+                if !derivedWorkspaceRoots.isEmpty {
+                    workspaceTreeSummary = await mentionRewriteService.generateWorkspaceTreeSummary(
+                        workspaceRoots: derivedWorkspaceRoots,
+                        activeDocumentPath: capturedSnapshot?.appContext?.documentPath
+                    )
+                }
+
+                let liveSessionContext = currentLiveSessionContext()
+                
+                if let context = capturedContext {
+                    let hasClipboardText = context.clipboardText != nil && !context.clipboardText!.isEmpty
+                    clipboardText = hasClipboardText ? context.clipboardText : nil
+                    
+                    contextMetadata = AIEnhancementService.ContextMetadata(
+                        hasClipboardText: hasClipboardText,
+                        clipboardText: clipboardText,
+                        hasClipboardImage: false,
+                        appContext: capturedSnapshot?.appContext,
+                        adapterCapabilities: mentionFormattingCapabilities,
+                        routingSignal: capturedRoutingSignal,
+                        workspaceFileTree: workspaceTreeSummary,
+                        liveSessionContext: liveSessionContext,
+                        vocabularyWords: vocabularyWords,
+                        replacementCorrections: replacementCorrections
+                    )
+                } else if let appContext = capturedSnapshot?.appContext {
+                    contextMetadata = AIEnhancementService.ContextMetadata(
+                        hasClipboardText: false,
+                        clipboardText: nil,
+                        hasClipboardImage: false,
+                        appContext: appContext,
+                        adapterCapabilities: mentionFormattingCapabilities,
+                        routingSignal: capturedRoutingSignal,
+                        workspaceFileTree: workspaceTreeSummary,
+                        liveSessionContext: liveSessionContext,
+                        vocabularyWords: vocabularyWords,
+                        replacementCorrections: replacementCorrections
+                    )
+                } else if let liveSessionContext {
+                    contextMetadata = AIEnhancementService.ContextMetadata(
+                        hasClipboardText: false,
+                        clipboardText: nil,
+                        hasClipboardImage: false,
+                        appContext: nil,
+                        adapterCapabilities: mentionFormattingCapabilities,
+                        routingSignal: capturedRoutingSignal,
+                        workspaceFileTree: workspaceTreeSummary,
+                        liveSessionContext: liveSessionContext,
+                        vocabularyWords: vocabularyWords,
+                        replacementCorrections: replacementCorrections
+                    )
+                } else if !vocabularyWords.isEmpty || !replacementCorrections.isEmpty {
+                    contextMetadata = AIEnhancementService.ContextMetadata(
+                        hasClipboardText: false,
+                        clipboardText: nil,
+                        hasClipboardImage: false,
+                        appContext: nil,
+                        adapterCapabilities: mentionFormattingCapabilities,
+                        routingSignal: capturedRoutingSignal,
+                        workspaceFileTree: workspaceTreeSummary,
+                        liveSessionContext: nil,
+                        vocabularyWords: vocabularyWords,
+                        replacementCorrections: replacementCorrections
+                    )
+                }
+
+                finalText = try await aiEnhancementService.enhance(
+                    text: textAfterMentions,
+                    apiEndpoint: apiEndpoint,
+                    apiKey: apiKey,
+                    model: settingsStore.aiModel,
+                    customPrompt: basePrompt,
+                    imageBase64: nil,
+                    context: contextMetadata
+                )
+                if let capabilities = mentionFormattingCapabilities,
+                   capabilities.supportsFileMentions,
+                   !derivedWorkspaceRoots.isEmpty {
+                    let renderedPlaceholders = mentionRewriteService.renderCanonicalPlaceholders(
+                        in: finalText,
+                        capabilities: capabilities
+                    )
+                    finalText = renderedPlaceholders.text
+
+                    if renderedPlaceholders.didRewrite {
+                        Log.app.info("Post-enhancement placeholder render: \(renderedPlaceholders.rewrittenCount) placeholder(s) rendered, \(renderedPlaceholders.preservedCount) preserved")
+                    } else {
+                        let postEnhancementRewriteResult = await mentionRewriteService.rewrite(
+                            text: finalText,
+                            capabilities: capabilities,
+                            workspaceRoots: derivedWorkspaceRoots,
+                            activeDocumentPath: capturedSnapshot?.appContext?.documentPath
+                        )
+                        finalText = postEnhancementRewriteResult.text
+                        if postEnhancementRewriteResult.didRewrite {
+                            Log.app.info("Post-enhancement mention rewrite: \(postEnhancementRewriteResult.rewrittenCount) mention(s) rewritten, \(postEnhancementRewriteResult.preservedCount) preserved")
+                        }
+                    }
+                }
+                capturedContext = nil
+                capturedSnapshot = nil
+                capturedAdapterCapabilities = nil
+                capturedRoutingSignal = nil
+                stopLiveContextSession()
+                enhancedWithModel = settingsStore.aiModel
+                Log.app.info("AI enhancement completed, original: \(textAfterMentions.count) chars, enhanced: \(finalText.count) chars")
+            } catch {
+                Log.app.error("AI enhancement failed: \(error)")
+                AlertManager.shared.showAIEnhancementErrorAlert(error: error)
+                originalText = nil
+            }
+        } else {
+            if !settingsStore.aiEnhancementEnabled {
+                Log.app.debug("AI enhancement disabled, no original text to save")
+            } else if settingsStore.apiEndpoint == nil {
+                Log.app.debug("AI enhancement enabled but no API endpoint configured")
+            } else if settingsStore.loadAPIKey(for: settingsStore.currentAIProvider) == nil {
+                Log.app.debug("AI enhancement enabled but no API key configured")
+            }
+        }
+
+        finalText = normalizedTranscriptionText(finalText)
+        guard !isTranscriptionEffectivelyEmpty(finalText) else {
+            handleNoSpeechDetected(context: "recording")
+            return
+        }
+
+        var outputSucceeded = false
+        do {
+            if outputManager.outputMode == .directInsert {
+                ensureAccessibilityPermissionForDirectInsert(trigger: "output", showFallbackAlert: true)
+            }
+            let outputText = settingsStore.addTrailingSpace ? finalText + " " : finalText
+            try await outputManager.output(outputText)
+            outputSucceeded = true
+        } catch {
+            Log.app.error("Output failed: \(error)")
+        }
+
+        guard Self.shouldPersistHistory(outputSucceeded: outputSucceeded, text: finalText) else { return }
+
+        do {
+            try historyStore.save(
+                text: finalText,
+                originalText: originalText,
+                duration: duration,
+                modelUsed: settingsStore.selectedModel,
+                enhancedWith: enhancedWithModel
+            )
+            updateRecentTranscriptsMenu()
+        } catch {
+            Log.app.error("Failed to save to history: \(error)")
+        }
+    }
+    
+    // MARK: - Escape Key Cancellation
+    
+    private func setupEscapeKeyMonitor() {
+        if escapeEventTap != nil, escapeRunLoopSource != nil {
+            installEscapeGlobalMonitorFallbackIfNeeded()
+            return
+        }
+
+        if escapeEventTap != nil, escapeRunLoopSource == nil {
+            Log.app.warning("Escape event tap missing run loop source; recreating monitor")
+            escapeEventTap = nil
+        }
+
+        let eventMask = (1 << CGEventType.keyDown.rawValue)
+        
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        
+        guard let eventTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(eventMask),
+            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+                
+                let coordinator = Unmanaged<AppCoordinator>.fromOpaque(refcon).takeUnretainedValue()
+                return coordinator.handleKeyEvent(proxy: proxy, type: type, event: event)
+            },
+            userInfo: refcon
+        ) else {
+            Log.app.error("Failed to create CGEventTap - Accessibility or Input Monitoring permission may be required")
+            installEscapeGlobalMonitorFallbackIfNeeded()
+            return
+        }
+
+        installEscapeGlobalMonitorFallbackIfNeeded()
+        
+        escapeEventTap = eventTap
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0) else {
+            Log.app.error("Failed to create run loop source for escape CGEventTap")
+            escapeEventTap = nil
+            return
+        }
+
+        escapeRunLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: eventTap, enable: true)
+        Log.app.info("Escape key monitor installed")
+    }
+
+    private func setupModifierKeyMonitor() {
+        if modifierEventTap != nil, modifierRunLoopSource != nil {
+            removeModifierGlobalMonitorFallbackIfNeeded()
+            return
+        }
+
+        if modifierEventTap != nil, modifierRunLoopSource == nil {
+            Log.hotkey.warning("Modifier event tap missing run loop source; recreating monitor")
+            modifierEventTap = nil
+        }
+
+        let eventMask = (1 << CGEventType.flagsChanged.rawValue)
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+
+        guard let eventTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(eventMask),
+            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+
+                let coordinator = Unmanaged<AppCoordinator>.fromOpaque(refcon).takeUnretainedValue()
+                return coordinator.handleModifierKeyEvent(proxy: proxy, type: type, event: event)
+            },
+            userInfo: refcon
+        ) else {
+            Log.hotkey.error("Failed to create modifier CGEventTap - Accessibility or Input Monitoring permission may be required")
+            installModifierGlobalMonitorFallbackIfNeeded()
+            return
+        }
+
+        removeModifierGlobalMonitorFallbackIfNeeded()
+
+        modifierEventTap = eventTap
+
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0) else {
+            Log.hotkey.error("Failed to create run loop source for modifier CGEventTap")
+            modifierEventTap = nil
+            return
+        }
+
+        modifierRunLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: eventTap, enable: true)
+        Log.hotkey.info("Modifier key monitor installed")
+    }
+
+    private func installEscapeGlobalMonitorFallbackIfNeeded() {
+        guard escapeGlobalMonitor == nil else { return }
+
+        escapeGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor in
+                self?.handleEscapeSignal(source: "nsevent-global")
+            }
+        }
+
+        if escapeGlobalMonitor != nil {
+            Log.app.warning("Using NSEvent global monitor fallback for escape key (observation only; suppression unavailable)")
+        }
+    }
+
+    private func removeEscapeGlobalMonitorFallbackIfNeeded() {
+        guard let monitor = escapeGlobalMonitor else { return }
+        NSEvent.removeMonitor(monitor)
+        escapeGlobalMonitor = nil
+        Log.app.debug("Removed NSEvent global monitor fallback for escape key")
+    }
+
+    private func installModifierGlobalMonitorFallbackIfNeeded() {
+        guard modifierGlobalMonitor == nil else { return }
+
+        modifierGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
+            guard let cgEvent = event.cgEvent else { return }
+            Task { @MainActor in
+                self?.hotkeyManager.handleModifierFlagsChanged(event: cgEvent)
+            }
+        }
+
+        if modifierGlobalMonitor != nil {
+            Log.hotkey.warning("Using NSEvent global monitor fallback for modifier changes")
+        }
+    }
+
+    private func removeModifierGlobalMonitorFallbackIfNeeded() {
+        guard let monitor = modifierGlobalMonitor else { return }
+        NSEvent.removeMonitor(monitor)
+        modifierGlobalMonitor = nil
+        Log.hotkey.debug("Removed NSEvent global monitor fallback for modifier changes")
+    }
+    
+    static func shouldSuppressEscapeEvent(isRecording: Bool, isProcessing: Bool) -> Bool {
+        isRecording || isProcessing
+    }
+
+    static func isDoubleEscapePress(
+        now: Date,
+        lastEscapeTime: Date?,
+        threshold: TimeInterval
+    ) -> Bool {
+        guard let lastEscapeTime else { return false }
+        return now.timeIntervalSince(lastEscapeTime) <= threshold
+    }
+
+    private nonisolated func handleKeyEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let disabledType = type
+            Task { @MainActor in
+                if let tap = self.escapeEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    Log.app.warning("Escape key monitor was disabled (type=\(disabledType.rawValue)); re-enabled")
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type == .keyDown else { return Unmanaged.passUnretained(event) }
+
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        guard keyCode == 53 else {
+            Task { @MainActor in
+                self.scheduleFocusOrWindowContextRefreshIfNeeded()
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        
+        let shouldSuppress: Bool
+        if Thread.isMainThread {
+            shouldSuppress = MainActor.assumeIsolated {
+                let suppress = Self.shouldSuppressEscapeEvent(
+                    isRecording: self.isRecording,
+                    isProcessing: self.isProcessing
+                )
+                self.handleEscapeSignal(source: "cg-event-tap")
+
+                if suppress {
+                    Log.app.info("Escape intercepted+suppressing (recordingOrProcessing=true)")
+                } else {
+                    Log.app.debug("Escape observed+forwarding (recordingOrProcessing=false)")
+                }
+
+                return suppress
+            }
+        } else {
+            shouldSuppress = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    let suppress = Self.shouldSuppressEscapeEvent(
+                        isRecording: self.isRecording,
+                        isProcessing: self.isProcessing
+                    )
+                    self.handleEscapeSignal(source: "cg-event-tap")
+
+                    if suppress {
+                        Log.app.info("Escape intercepted+suppressing (recordingOrProcessing=true)")
+                    } else {
+                        Log.app.debug("Escape observed+forwarding (recordingOrProcessing=false)")
+                    }
+
+                    return suppress
+                }
+            }
+        }
+
+        return shouldSuppress ? nil : Unmanaged.passUnretained(event)
+    }
+
+    private func handleEscapeSignal(source: String) {
+        let now = Date()
+        if let lastSignal = lastEscapeSignalTime,
+           now.timeIntervalSince(lastSignal) <= duplicateEscapeSignalThreshold {
+            Log.app.debug("Ignoring duplicate escape signal from \(source)")
+            return
+        }
+
+        lastEscapeSignalTime = now
+        Log.app.info("Escape signal received (source=\(source))")
+        handleEscapeKeyPress()
+    }
+
+    private nonisolated func handleModifierKeyEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            let disabledType = type
+            Task { @MainActor in
+                if let tap = self.modifierEventTap {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    Log.hotkey.warning("Modifier key monitor was disabled (type=\(disabledType.rawValue)); re-enabled")
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard type == .flagsChanged else { return Unmanaged.passUnretained(event) }
+
+        Task { @MainActor in
+            hotkeyManager.handleModifierFlagsChanged(event: event)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+    
+    private func handleEscapeKeyPress() {
+        guard isRecording || isProcessing else { return }
+        
+        let now = Date()
+        
+        if Self.isDoubleEscapePress(
+            now: now,
+            lastEscapeTime: lastEscapeTime,
+            threshold: doubleEscapeThreshold
+        ) {
+            lastEscapeTime = nil
+            floatingIndicatorController.clearEscapePrimed()
+            cancelCurrentOperation()
+        } else {
+            lastEscapeTime = now
+            if settingsStore.floatingIndicatorEnabled {
+                floatingIndicatorController.showEscapePrimed()
+            }
+        }
+    }
+    
+    private func cancelCurrentOperation() {
+        guard isRecording || isProcessing else {
+            Log.app.debug("Double-escape pressed but no operation in progress")
+            return
+        }
+        
+        Log.app.info("Cancelling current operation via double-escape")
+        
+        audioRecorder.resetAudioEngine()
+        mediaPauseService.endRecordingSession()
+        isRecording = false
+        isProcessing = false
+        recordingStartTime = nil
+        capturedContext = nil
+        capturedSnapshot = nil
+        capturedAdapterCapabilities = nil
+        capturedRoutingSignal = nil
+        stopLiveContextSession()
+        updateVibeRuntimeStateFromSettings()
+        error = nil
+
+        statusBarController.setIdleState()
+        statusBarController.updateMenuState()
+        
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.finishProcessing()
+            } else {
+                floatingIndicatorController.finishProcessing()
+            }
+        }
+    }
+
+    private func resetProcessingState() {
+        mediaPauseService.endRecordingSession()
+        isProcessing = false
+        recordingStartTime = nil
+        capturedContext = nil
+        capturedSnapshot = nil
+        capturedAdapterCapabilities = nil
+        capturedRoutingSignal = nil
+        stopLiveContextSession()
+        updateVibeRuntimeStateFromSettings()
+        statusBarController.setIdleState()
+        statusBarController.updateMenuState()
+
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.finishProcessing()
+            } else {
+                floatingIndicatorController.finishProcessing()
+            }
+        }
+    }
+
+    // MARK: - Pill Context Menu Actions
+
+    private func handleHidePillIndicatorForOneHour() {
+        let hideDuration: TimeInterval = 60 * 60
+        pillIndicatorHiddenUntil = Date().addingTimeInterval(hideDuration)
+
+        pillFloatingIndicatorController.hide()
+
+        pillIndicatorHiddenTask?.cancel()
+        pillIndicatorHiddenTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(hideDuration * 1_000_000_000))
+            } catch {
+                return
+            }
+
+            await MainActor.run {
+                guard let self = self else { return }
+                self.pillIndicatorHiddenUntil = nil
+                self.updateFloatingIndicatorVisibility()
+            }
+        }
+
+        Log.ui.info("Pill indicator hidden for one hour")
+    }
+
+    private func handleReportIssue() {
+        guard let supportURL = URL(string: "https://github.com/watzon/voxnote/issues") else { return }
+        NSWorkspace.shared.open(supportURL)
+    }
+
+    private func handleSelectInputDeviceUID(_ uid: String) {
+        settingsStore.selectedInputDeviceUID = uid
+        audioRecorder.setPreferredInputDeviceUID(uid)
+
+        if uid.isEmpty {
+            Log.audio.info("Selected input device: system default")
+        } else {
+            Log.audio.info("Selected input device UID: \(uid)")
+        }
+    }
+
+    // MARK: - Copy Last Transcript
+
+    private func handleCopyLastTranscript() async {
+        do {
+            let records = try historyStore.fetch(limit: 1)
+            guard let lastRecord = records.first else {
+                Log.app.warning("No transcripts to copy")
+                return
+            }
+
+            await MainActor.run {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.writeObjects([lastRecord.text as NSString])
+            }
+            Log.app.info("Copied last transcript to clipboard")
+        } catch {
+            Log.app.error("Failed to copy last transcript: \(error)")
+        }
+    }
+
+    private func handlePasteLastTranscript() async {
+        do {
+            let records = try historyStore.fetch(limit: 1)
+            guard let lastRecord = records.first else {
+                Log.app.warning("No transcripts to paste")
+                return
+            }
+
+            if permissionManager.checkAccessibilityPermission() {
+                do {
+                    try await outputManager.pasteText(lastRecord.text)
+                    Log.output.info("Pasted last transcript into active app")
+                    return
+                } catch {
+                    Log.output.error("Failed to paste last transcript directly: \(error)")
+                }
+            }
+
+            try outputManager.copyToClipboard(lastRecord.text)
+            Log.output.info("Copied last transcript to clipboard (paste fallback)")
+        } catch {
+            Log.output.error("Failed to prepare last transcript for paste: \(error)")
+        }
+    }
+
+    // MARK: - Export Last Transcript
+
+    private func handleExportLastTranscript() async {
+        do {
+            let records = try historyStore.fetch(limit: 1)
+            guard let lastRecord = records.first else {
+                Log.app.warning("No transcripts to export")
+                return
+            }
+
+            await MainActor.run {
+                let savePanel = NSSavePanel()
+                savePanel.allowedContentTypes = [.plainText]
+                savePanel.nameFieldStringValue = "transcript.txt"
+                savePanel.title = "Export Transcript"
+
+                guard savePanel.runModal() == .OK, let url = savePanel.url else { return }
+
+                do {
+                    try lastRecord.text.write(to: url, atomically: true, encoding: .utf8)
+                    Log.app.info("Exported transcript to \(url.lastPathComponent)")
+                } catch {
+                    Log.app.error("Failed to export transcript: \(error)")
+                }
+            }
+        } catch {
+            Log.app.error("Failed to fetch transcript for export: \(error)")
+        }
+    }
+
+    // MARK: - Clear Audio Buffer
+
+    private func handleClearAudioBuffer() async {
+        guard isRecording else {
+            if settingsStore.floatingIndicatorEnabled {
+                if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                    pillFloatingIndicatorController.finishProcessing()
+                } else {
+                    floatingIndicatorController.finishProcessing()
+                }
+            }
+            return
+        }
+
+        Log.app.info("Clearing audio buffer")
+        audioRecorder.cancelRecording()
+        mediaPauseService.endRecordingSession()
+        isRecording = false
+        recordingStartTime = nil
+        stopLiveContextSession()
+        updateVibeRuntimeStateFromSettings()
+
+        statusBarController.setIdleState()
+
+        if settingsStore.floatingIndicatorEnabled {
+            if settingsStore.floatingIndicatorType == FloatingIndicatorType.pill.rawValue {
+                pillFloatingIndicatorController.finishProcessing()
+            } else {
+                floatingIndicatorController.stopRecording()
+            }
+        }
+    }
+
+    // MARK: - Cancel Operation
+
+    private func handleCancelOperation() async {
+        cancelCurrentOperation()
+    }
+
+    // MARK: - Toggle Output Mode
+
+    private func handleToggleOutputMode() {
+        let newMode = settingsStore.outputMode == "clipboard" ? "directInsert" : "clipboard"
+        settingsStore.outputMode = newMode
+        Log.app.info("Output mode changed to: \(newMode)")
+    }
+
+    private func ensureAccessibilityPermissionForDirectInsert(trigger: String, showFallbackAlert: Bool) {
+        guard outputManager.outputMode == .directInsert else { return }
+
+        let hasPermission = permissionManager.checkAccessibilityPermission()
+        if hasPermission {
+            hasShownAccessibilityFallbackAlertThisLaunch = false
+            ensureGlobalKeyMonitorsIfPossible()
+            return
+        }
+
+        if !hasRequestedAccessibilityPermissionThisLaunch {
+            hasRequestedAccessibilityPermissionThisLaunch = true
+
+            let grantedImmediately = permissionManager.requestAccessibilityPermission(showPrompt: true)
+            Log.app.info("Requested Accessibility permission (trigger=\(trigger), grantedImmediately=\(grantedImmediately))")
+
+            permissionManager.refreshAccessibilityPermissionStatus()
+        }
+
+        let hasPermissionAfterRequest = permissionManager.checkAccessibilityPermission()
+        if hasPermissionAfterRequest {
+            hasShownAccessibilityFallbackAlertThisLaunch = false
+            ensureGlobalKeyMonitorsIfPossible()
+            return
+        }
+
+        Log.app.info("Accessibility permission not granted - direct insert will use clipboard fallback")
+
+        if showFallbackAlert && !hasShownAccessibilityFallbackAlertThisLaunch {
+            hasShownAccessibilityFallbackAlertThisLaunch = true
+            AlertManager.shared.showAccessibilityPermissionAlert()
+        }
+
+    }
+
+    private func ensureGlobalKeyMonitorsIfPossible() {
+        guard permissionManager.checkAccessibilityPermission() else { return }
+
+        setupEscapeKeyMonitor()
+        setupModifierKeyMonitor()
+    }
+
+    // MARK: - Toggle AI Enhancement
+
+    private func handleToggleAIEnhancement() {
+        settingsStore.aiEnhancementEnabled.toggle()
+        let status = settingsStore.aiEnhancementEnabled ? "enabled" : "disabled"
+        Log.app.info("AI enhancement \(status)")
+
+        if !settingsStore.aiEnhancementEnabled {
+            stopLiveContextSession()
+        } else if isRecording, shouldRunLiveContextSession() {
+            startLiveContextSessionIfNeeded(initialSnapshot: capturedSnapshot)
+        }
+
+        updateVibeRuntimeStateFromSettings()
+    }
+
+    // MARK: - Select Prompt Preset
+
+    private func handleSelectPromptPreset(_ presetId: String?) {
+        settingsStore.selectedPresetId = presetId
+
+        if let presetId = presetId,
+           let presetUUID = UUID(uuidString: presetId),
+           let allPresets = try? promptPresetStore.fetchAll(),
+           let selectedPreset = allPresets.first(where: { $0.id == presetUUID }) {
+            settingsStore.aiEnhancementPrompt = selectedPreset.prompt
+            Log.app.info("Prompt preset changed to: \(selectedPreset.name)")
+        } else {
+            Log.app.info("Prompt preset changed to: Custom")
+        }
+
+        statusBarController.updateDynamicItems()
+    }
+
+    // MARK: - Toggle Floating Indicator
+
+    private func handleToggleFloatingIndicator() {
+        settingsStore.floatingIndicatorEnabled.toggle()
+
+        if settingsStore.floatingIndicatorEnabled {
+            pillIndicatorHiddenUntil = nil
+            pillIndicatorHiddenTask?.cancel()
+            pillIndicatorHiddenTask = nil
+        }
+
+        let status = settingsStore.floatingIndicatorEnabled ? "enabled" : "disabled"
+        Log.app.info("Floating indicator \(status)")
+    }
+
+    // MARK: - Toggle Launch at Login
+
+    private func handleToggleLaunchAtLogin() {
+        let newValue = !settingsStore.launchAtLogin
+        do {
+            try launchAtLoginManager.setEnabled(newValue)
+            settingsStore.launchAtLogin = newValue
+            let status = newValue ? "enabled" : "disabled"
+            Log.app.info("Launch at login \(status)")
+        } catch {
+            Log.app.error("Failed to toggle launch at login: \(error)")
+        }
+    }
+
+    private func handleCheckForUpdates() {
+        if updateService.shouldDeferUpdate(isRecording: isRecording || isProcessing) {
+            AlertManager.shared.showGenericErrorAlert(
+                title: "Update Deferred",
+                message: "Finish recording or processing before checking for updates."
+            )
+            return
+        }
+
+        updateService.checkForUpdates()
+    }
+
+    // MARK: - Open History
+
+    private func handleOpenHistory() {
+        mainWindowController.showHistory()
+    }
+
+    // MARK: - Show App
+
+    private func handleShowApp() {
+        mainWindowController.show()
+    }
+
+    func switchToModel(named modelName: String) async {
+        guard modelName != activeModelName else {
+            Log.app.info("Model \(modelName) is already active")
+            return
+        }
+        
+        guard !isRecording && !isProcessing else {
+            Log.app.warning("Cannot switch model while recording or processing")
+            return
+        }
+        
+        Log.app.info("Switching to model: \(modelName)")
+        
+        await modelManager.refreshDownloadedModels()
+        guard let model = modelManager.availableModels.first(where: { $0.name == modelName }) else {
+            Log.app.error("Cannot switch to model \(modelName): not found")
+            return
+        }
+        
+        if !modelManager.isModelDownloaded(modelName) {
+            Log.app.error("Cannot switch to model \(modelName): not downloaded")
+            return
+        }
+        
+        splashController.setLoading("Switching to \(model.displayName)...")
+        
+        do {
+            try await loadAndActivateModel(named: modelName, provider: model.provider)
+            settingsStore.selectedModel = modelName
+            statusBarController.updateDynamicItems()
+            Log.model.info("Switched to model \(modelName) successfully")
+        } catch {
+            if model.provider == .whisperKit {
+                do {
+                    try await attemptWhisperModelRepairAndReload(
+                        modelName: modelName,
+                        displayName: model.displayName
+                    )
+                    settingsStore.selectedModel = modelName
+                    statusBarController.updateDynamicItems()
+                    Log.model.info("Model repaired and switched successfully: \(modelName)")
+                    return
+                } catch {
+                    handleModelLoadError(error, context: "Failed to repair switched model")
+                    AlertManager.shared.showModelLoadErrorAlert(error: error)
+                    return
+                }
+            }
+
+            handleModelLoadError(error, context: "Failed to switch model")
+            AlertManager.shared.showModelLoadErrorAlert(error: error)
+        }
+    }
+    
+    // MARK: - Update Recent Transcripts
+
+    private func updateRecentTranscriptsMenu() {
+        Task {
+            do {
+                let records = try historyStore.fetch(limit: 5)
+                let transcripts = records.map { (id: $0.id, text: $0.text, timestamp: $0.timestamp) }
+                await MainActor.run {
+                    statusBarController.updateRecentTranscripts(transcripts)
+                }
+            } catch {
+                Log.app.error("Failed to update recent transcripts: \(error)")
+            }
+        }
+    }
+
+    func cleanup() {
+        pillIndicatorHiddenTask?.cancel()
+        pillIndicatorHiddenTask = nil
+
+        if let eventTap = escapeEventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            if let source = escapeRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            escapeEventTap = nil
+            escapeRunLoopSource = nil
+        }
+
+        if let eventTap = modifierEventTap {
+            CGEvent.tapEnable(tap: eventTap, enable: false)
+            if let source = modifierRunLoopSource {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            modifierEventTap = nil
+            modifierRunLoopSource = nil
+        }
+    }
+}

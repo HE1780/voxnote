@@ -273,7 +273,7 @@ xcrun notarytool history --keychain-profile "notarytool-password"
 ## Directory Structure
 
 ```
-pindrop/
+voxnote/
 ├── build/                  # Build output
 │   └── Release/
 │       └── voxnote.app

@@ -1,23 +1,32 @@
 # voxnote 🎤
 
-> The only 100% open source, truly Mac-native AI dictation app
+> A major version fork of the open-source Pindrop Mac-native AI dictation app
 
-[![GitHub stars](https://img.shields.io/github/stars/watzon/pindrop?style=flat-square)](https://github.com/watzon/pindrop/stargazers)
-[![GitHub license](https://img.shields.io/github/license/watzon/pindrop?style=flat-square)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/HE1780/voxnote?style=flat-square)](https://github.com/HE1780/voxnote/stargazers)
+[![GitHub license](https://img.shields.io/github/license/HE1780/voxnote?style=flat-square)](LICENSE)
 [![macOS](https://img.shields.io/badge/macOS-14.0+-blue?style=flat-square&logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift-5.9+-orange?style=flat-square&logo=swift)](https://swift.org/)
 
 ![voxnote Screenshot](assets/images/screenshot.png)
 
-**voxnote** is a menu bar dictation app for macOS that turns your speech into text—completely offline, completely private. Built with pure Swift/SwiftUI and powered by WhisperKit for optimal Apple Silicon performance.
+**voxnote** is a major version fork and enhancement of [Pindrop](https://github.com/HE1780/voxnote.git), a menu bar dictation app for macOS that turns your speech into text—completely offline, completely private. Built with pure Swift/SwiftUI and powered by WhisperKit for optimal Apple Silicon performance.
 
-**[Download Latest Release](https://github.com/watzon/pindrop/releases)** · **[Documentation](#documentation)** · **[Contributing](#contributing)** · **[Community](#community)**
+## 📦 Project Information
+
+- **Current Repository**: [https://github.com/HE1780/voxnote](https://github.com/HE1780/voxnote)
+- **Based on**: [Pindrop](https://github.com/HE1780/voxnote.git) by @watzon
+- **License**: MIT (inherited from Pindrop)
+- **Status**: Major version fork with significant enhancements and modifications
+
+**[Download Latest Release](https://github.com/HE1780/voxnote/releases)** · **[Documentation](#documentation)** · **[Contributing](#contributing)** · **[Community](#community)**
 
 ---
 
 ## Why voxnote?
 
-While other dictation apps compromise on privacy, performance, or platform fidelity, voxnote is designed specifically for Mac users who refuse to compromise.
+voxnote is a major version fork of [Pindrop](https://github.com/HE1780/voxnote.git), the original open-source Mac-native AI dictation app. We've taken the solid foundation of Pindrop and are building upon it with significant enhancements, new features, and improvements.
+
+While other dictation apps compromise on privacy, performance, or platform fidelity, voxnote (and Pindrop before it) is designed specifically for Mac users who refuse to compromise.
 
 | Pillar                         | What It Means                                                              |
 | ------------------------------ | -------------------------------------------------------------------------- |
@@ -95,8 +104,8 @@ Since this is an open-source project, you can also build it yourself. Don't worr
 ### Step 1: Clone the Repository
 
 ```bash
-git clone https://github.com/watzon/pindrop.git
-cd pindrop
+git clone https://github.com/HE1780/voxnote.git
+cd voxnote
 ```
 
 ### Step 2: Open in Xcode
@@ -175,10 +184,10 @@ Releases are built via GitHub Actions. To create a new release:
 just release 1.5.5
 
 # 2. Wait for GitHub Actions to complete
-#    Watch: https://github.com/watzon/pindrop/actions
+#    Watch: https://github.com/HE1780/voxnote/actions
 
-# 3. Publish the draft release on GitHub
-#    https://github.com/watzon/pindrop/releases
+# 3. Publish draft release on GitHub
+#    https://github.com/HE1780/voxnote/releases
 ```
 
 ## First Launch
@@ -354,8 +363,8 @@ xcodebuild test -scheme voxnote -destination 'platform=macOS'
 
 Join the conversation and get help:
 
-- **[GitHub Discussions](https://github.com/watzon/pindrop/discussions)** — Ask questions, share ideas, and connect with other users
-- **[GitHub Issues](https://github.com/watzon/pindrop/issues)** — Report bugs or request features
+- **[GitHub Discussions](https://github.com/HE1780/voxnote/discussions)** — Ask questions, share ideas, and connect with other users
+- **[GitHub Issues](https://github.com/HE1780/voxnote/issues)** — Report bugs or request features
 
 ## Contributing
 
@@ -365,12 +374,21 @@ Whether you're fixing a bug, adding a feature, or improving documentation, your 
 
 ## License
 
-MIT License. See the [LICENSE](LICENSE) file for details.
+MIT License. See [LICENSE](LICENSE) file for details.
+
+This project is a major version fork of [Pindrop](https://github.com/HE1780/voxnote.git), which is also licensed under MIT.
 
 ## Acknowledgments
 
+### Original Project
+- **[Pindrop](https://github.com/HE1780/voxnote.git)** — The original open-source Mac-native AI dictation app by @watzon. This project would not exist without Pindrop's solid foundation and generous MIT licensing.
+
+### Core Technologies
 - [WhisperKit](https://github.com/argmaxinc/WhisperKit) — The Swift implementation that makes this possible
 - [OpenAI Whisper](https://github.com/openai/whisper) — The original speech recognition model
+
+### Contributing Back
+As this is a fork of an open-source project, we encourage users to also check out and contribute to the original Pindrop project when appropriate.
 
 ---
 

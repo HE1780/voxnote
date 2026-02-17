@@ -1,10 +1,10 @@
 #!/bin/bash
 
 # Create a temporary Swift file to bootstrap the project
-cat > /tmp/bootstrap_pindrop.swift << 'EOF'
+cat > /tmp/bootstrap_voxnote.swift << 'EOF'
 import Foundation
 
-let projectPath = "/Users/watzon/Projects/personal/pindrop"
+let projectPath = "/Users/watzon/Projects/personal/voxnote"
 let xcodeproj = "\(projectPath)/voxnote.xcodeproj"
 
 print("Creating Xcode project at: \(xcodeproj)")
@@ -25,7 +25,7 @@ cat > Info.plist << 'PLISTEOF'
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>com.pindrop.app</string>
+    <string>com.voxnote.app</string>
 </dict>
 </plist>
 PLISTEOF

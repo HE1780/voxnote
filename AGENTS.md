@@ -9,7 +9,7 @@ voxnote is a 100% open-source, Mac-native AI dictation app built with Swift/Swif
 
 ## STRUCTURE
 ```
-pindrop/
+voxnote/
 ├── voxnote/                    # Main app bundle
 │   ├── voxnoteApp.swift        # @main entry point
 │   ├── AppCoordinator.swift    # Service orchestration

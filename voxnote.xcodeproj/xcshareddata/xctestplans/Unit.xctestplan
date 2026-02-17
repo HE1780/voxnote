@@ -11,11 +11,11 @@
   "defaultOptions" : {
     "environmentVariableEntries" : [
       {
-        "key" : "PINDROP_TEST_MODE",
+        "key" : "VOXNOTE_TEST_MODE",
         "value" : "1"
       },
       {
-        "key" : "PINDROP_RUN_INTEGRATION_TESTS",
+        "key" : "VOXNOTE_RUN_INTEGRATION_TESTS",
         "value" : "0"
       }
     ]
