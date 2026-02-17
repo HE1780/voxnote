@@ -1,0 +1,44 @@
+# Xcode user data
+*.xcuserstate
+xcuserdata/
+
+# Build products
+build/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Distribution
+dist/
+appcast.xml
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+
+# CocoaPods (if used)
+Pods/
+
+# Carthage (if used)
+Carthage/Build/
+
+# macOS
+.DS_Store
+*.swp
+*~
+
+# IDE
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+
+# Docs
+.sisyphus/
+
+# Test coverage
+*.profraw
+
+# Temporary scripts and build artifacts
+*.py
+package-lock.json
