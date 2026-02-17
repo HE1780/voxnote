@@ -39,6 +39,9 @@ Carthage/Build/
 # Test coverage
 *.profraw
 
-# Temporary scripts and build artifacts
 *.py
 package-lock.json
+.claude/
+.opencode/
+.trae/
+Build/
